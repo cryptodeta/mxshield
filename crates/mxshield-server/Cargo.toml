@@ -1,0 +1,28 @@
+[package]
+name = "mxshield-server"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Standalone axum HTTP scan/learn API and Milter protocol framing for mxshield"
+
+[lints]
+workspace = true
+
+[dependencies]
+axum.workspace = true
+mxshield-auth.workspace = true
+mxshield-bayes.workspace = true
+mxshield-core.workspace = true
+mxshield-guard.workspace = true
+mxshield-inspect.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+http-body-util.workspace = true
+tower.workspace = true

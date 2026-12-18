@@ -1,0 +1,27 @@
+[package]
+name = "mxshield-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Standalone daemon and CLI for the mxshield anti-spam and security engine"
+
+[[bin]]
+name = "mxshield"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+clap.workspace = true
+mxshield-auth.workspace = true
+mxshield-core.workspace = true
+mxshield-inspect.workspace = true
+mxshield-server.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

@@ -1,0 +1,24 @@
+[package]
+name = "mxshield-auth"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "SPF, DKIM, DMARC, ARC authentication and DNSBL/RBL/SURBL reputation checks for mxshield"
+
+[lints]
+workspace = true
+
+[dependencies]
+async-trait.workspace = true
+base64.workspace = true
+hickory-resolver.workspace = true
+mxshield-core.workspace = true
+serde.workspace = true
+sha2.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true
