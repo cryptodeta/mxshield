@@ -13,8 +13,11 @@ use mxshield_core::config::InspectConfig;
 use mxshield_core::{Attachment, MxShieldError, ParsedMessage, Rule, ScanContext, SymbolHit};
 use serde::{Deserialize, Serialize};
 
-pub use archive::{inspect_zip_or_ooxml, ArchiveFindings};
-pub use clamav::{ClamAvClient, ClamAvRule, ClamAvVerdict};
+pub use archive::{
+    inspect_zip_or_ooxml, inspect_zip_or_ooxml_with_depth, ArchiveFindings,
+    DEFAULT_MAX_ARCHIVE_DEPTH,
+};
+pub use clamav::{ClamAvClient, ClamAvEndpoint, ClamAvRule, ClamAvVerdict};
 pub use magic::{
     detect_magic, file_extension, has_double_extension, is_dangerous_extension,
     is_magic_extension_mismatch, MagicKind,
@@ -38,6 +41,42 @@ pub struct AttachmentReport {
 pub struct InspectionReport {
     pub attachments: Vec<AttachmentReport>,
     pub url_symbols: Vec<SymbolHit>,
+}
+
+/// Findings from RTF embedded object and OLE2 payload inspection.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RtfFindings {
+    pub is_rtf: bool,
+    pub has_embedded_object: bool,
+    pub has_suspicious_ole: bool,
+}
+
+fn is_rtf_payload(data: &[u8]) -> bool {
+    data.len() >= 5 && data.starts_with(b"{\\rtf")
+}
+
+/// Inspect an RTF document for embedded OLE objects, ActiveX controls, and hex-encoded OLE2/Equation payloads.
+pub fn inspect_rtf(data: &[u8]) -> RtfFindings {
+    if !is_rtf_payload(data) {
+        return RtfFindings::default();
+    }
+    let slice = &data[..data.len().min(2 * 1024 * 1024)];
+    let lower = String::from_utf8_lossy(slice).to_ascii_lowercase();
+    let has_embedded_object = lower.contains("\\object")
+        || lower.contains("\\objdata")
+        || lower.contains("\\objocx")
+        || lower.contains("\\objemb");
+    let has_suspicious_ole = has_embedded_object
+        && (lower.contains("d0cf11e0")
+            || lower.contains("equation.3")
+            || lower.contains("package")
+            || lower.contains("\\objautlink")
+            || lower.contains("\\objupdate"));
+    RtfFindings {
+        is_rtf: true,
+        has_embedded_object,
+        has_suspicious_ole,
+    }
 }
 
 /// Run deep attachment & URL inspection against a ParsedMessage.
@@ -127,11 +166,12 @@ pub fn inspect_attachment(att: &Attachment, config: &InspectConfig) -> Attachmen
 
     // ZIP / OOXML inspection
     if detected == MagicKind::ZipOrOoxml {
-        if let Some(zf) = inspect_zip_or_ooxml(
+        if let Some(zf) = inspect_zip_or_ooxml_with_depth(
             &att.data,
             config.max_archive_entries,
             config.max_compression_ratio,
             config.max_uncompressed_bytes,
+            config.max_archive_depth,
         ) {
             if zf.has_vba_macro {
                 symbols.push(
@@ -182,6 +222,16 @@ pub fn inspect_attachment(att: &Attachment, config: &InspectConfig) -> Attachmen
                         "ZIP_BOMB_SUSPECTED",
                         8.0,
                         format!("Archive {filename} exceeds safe entry count/ratio/size limits"),
+                    )
+                    .with_option(&filename),
+                );
+            }
+            if zf.nested_depth_exceeded {
+                symbols.push(
+                    SymbolHit::new(
+                        "NESTED_ARCHIVE_DEPTH_EXCEEDED",
+                        5.5,
+                        format!("Archive {filename} exceeds maximum nested recursion depth"),
                     )
                     .with_option(&filename),
                 );
@@ -269,6 +319,31 @@ pub fn inspect_attachment(att: &Attachment, config: &InspectConfig) -> Attachmen
                     "PDF_EMBEDDED_FILE",
                     3.5,
                     format!("PDF attachment {filename} contains /EmbeddedFile stream"),
+                )
+                .with_option(&filename),
+            );
+        }
+    }
+
+    // RTF embedded object / OLE2 exploit heuristics
+    if config.check_rtf && is_rtf_payload(&att.data) {
+        let rtf = inspect_rtf(&att.data);
+        if rtf.has_embedded_object {
+            symbols.push(
+                SymbolHit::new(
+                    "RTF_EMBEDDED_OBJECT",
+                    5.0,
+                    format!("RTF attachment {filename} contains embedded OLE/ActiveX object"),
+                )
+                .with_option(&filename),
+            );
+        }
+        if rtf.has_suspicious_ole {
+            symbols.push(
+                SymbolHit::new(
+                    "RTF_SUSPICIOUS_OLE",
+                    7.5,
+                    format!("RTF attachment {filename} contains suspicious OLE2/Equation payload"),
                 )
                 .with_option(&filename),
             );
@@ -484,5 +559,165 @@ End Sub"#,
             verdict,
             ClamAvVerdict::Infected("Eicar-Test-Signature".into())
         );
+    }
+
+    #[tokio::test]
+    async fn clamav_ping_version_multichunk_unix_socket_and_fail_policies() {
+        use mxshield_core::config::ClamAvConfig;
+
+        // 1. Live TCP mock clamd supporting PING, VERSION, and multi-chunk INSTREAM
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+
+        tokio::spawn(async move {
+            for _ in 0..3 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut cmd_buf = Vec::new();
+                loop {
+                    let mut b = [0u8; 1];
+                    if sock.read_exact(&mut b).await.is_err() || b[0] == 0 {
+                        break;
+                    }
+                    cmd_buf.push(b[0]);
+                }
+                match cmd_buf.as_slice() {
+                    b"zPING" => {
+                        let _ = sock.write_all(b"PONG\0").await;
+                    }
+                    b"zVERSION" => {
+                        let _ = sock.write_all(b"ClamAV 1.4.0/27400\0").await;
+                    }
+                    b"zINSTREAM" => {
+                        let mut payload = Vec::new();
+                        loop {
+                            let mut len_buf = [0u8; 4];
+                            if sock.read_exact(&mut len_buf).await.is_err() {
+                                break;
+                            }
+                            let len = u32::from_be_bytes(len_buf) as usize;
+                            if len == 0 {
+                                break;
+                            }
+                            let mut chunk = vec![0u8; len];
+                            if sock.read_exact(&mut chunk).await.is_err() {
+                                break;
+                            }
+                            payload.extend_from_slice(&chunk);
+                        }
+                        let resp: &[u8] =
+                            if payload.len() > 16384 && payload.windows(5).any(|w| w == b"EICAR") {
+                                b"stream: MultiChunk.EICAR FOUND\0"
+                            } else {
+                                b"stream: OK\0"
+                            };
+                        let _ = sock.write_all(resp).await;
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        let client = ClamAvClient::new(addr.to_string(), std::time::Duration::from_secs(2));
+        assert!(client.ping().await.expect("ping"));
+        assert!(client
+            .version()
+            .await
+            .expect("version")
+            .starts_with("ClamAV 1.4.0"));
+
+        let mut big_payload = vec![b'A'; 20_000];
+        big_payload.extend_from_slice(b"EICAR");
+        assert_eq!(
+            client.scan_bytes(&big_payload).await.expect("multichunk"),
+            ClamAvVerdict::Infected("MultiChunk.EICAR".into())
+        );
+
+        // 2. Unix domain socket clamd test
+        #[cfg(unix)]
+        {
+            use tokio::net::UnixListener;
+            let sock_path =
+                std::env::temp_dir().join(format!("mxshield_clamd_{}.sock", std::process::id()));
+            let _ = std::fs::remove_file(&sock_path);
+            let ulistener = UnixListener::bind(&sock_path).expect("bind unix");
+            tokio::spawn(async move {
+                if let Ok((mut sock, _)) = ulistener.accept().await {
+                    let mut cmd = [0u8; 6];
+                    let _ = sock.read_exact(&mut cmd).await;
+                    let _ = sock.write_all(b"PONG\0").await;
+                }
+            });
+            let uclient = ClamAvClient::new_unix(&sock_path, std::time::Duration::from_secs(2));
+            assert!(uclient.ping().await.expect("unix ping"));
+            let _ = std::fs::remove_file(&sock_path);
+        }
+
+        // 3. Fail-open vs fail-closed policy when clamd is unreachable
+        let raw = b"From: a@example.com\r\nSubject: Hi\r\n\r\nHello";
+        let ctx = ScanContext::from_raw(raw.to_vec()).expect("ctx");
+
+        let fail_open_rule = ClamAvRule::new(ClamAvConfig {
+            enabled: true,
+            address: "127.0.0.1:1".into(),
+            unix_socket: None,
+            timeout_ms: 200,
+            fail_closed: false,
+        });
+        let hits_open = fail_open_rule.evaluate(&ctx).await.expect("fail open");
+        assert!(hits_open.iter().any(|h| h.name == "CLAMAV_FAIL_OPEN"));
+
+        let fail_closed_rule = ClamAvRule::new(ClamAvConfig {
+            enabled: true,
+            address: "127.0.0.1:1".into(),
+            unix_socket: None,
+            timeout_ms: 200,
+            fail_closed: true,
+        });
+        let hits_closed = fail_closed_rule.evaluate(&ctx).await.expect("fail closed");
+        assert!(hits_closed.iter().any(|h| h.name == "CLAMAV_SCAN_FAILED"));
+    }
+
+    #[test]
+    fn nested_archive_depth_cap_and_rtf_embedded_ole2_heuristics() {
+        use std::io::Write;
+        use zip::write::SimpleFileOptions;
+
+        let make_zip = |inner_name: &str, inner_bytes: &[u8]| -> Vec<u8> {
+            let mut buf = std::io::Cursor::new(Vec::new());
+            {
+                let mut zw = zip::ZipWriter::new(&mut buf);
+                zw.start_file(inner_name, SimpleFileOptions::default())
+                    .expect("start");
+                zw.write_all(inner_bytes).expect("write");
+                zw.finish().expect("finish");
+            }
+            buf.into_inner()
+        };
+
+        let z3 = make_zip("payload.exe", b"MZtest");
+        let z2 = make_zip("level3.zip", &z3);
+        let z1 = make_zip("level2.zip", &z2);
+        let z0 = make_zip("level1.zip", &z1);
+
+        // Depth cap 2 should flag nested_depth_exceeded
+        let findings =
+            inspect_zip_or_ooxml_with_depth(&z0, 100, 100.0, 10_000_000, 2).expect("zip findings");
+        assert!(findings.nested_depth_exceeded);
+
+        // Depth cap 4 should reach payload.exe
+        let deep =
+            inspect_zip_or_ooxml_with_depth(&z0, 100, 100.0, 10_000_000, 4).expect("deep findings");
+        assert!(!deep.nested_depth_exceeded);
+        assert!(deep.dangerous_entries.iter().any(|e| e == "payload.exe"));
+
+        // RTF embedded OLE2 heuristic
+        let rtf_bytes =
+            br"{\rtf1\ansi{\object\objemb{\*\objclass Equation.3}{\*\objdata d0cf11e0a1b11ae1}}}";
+        let rtf = inspect_rtf(rtf_bytes);
+        assert!(rtf.is_rtf);
+        assert!(rtf.has_embedded_object);
+        assert!(rtf.has_suspicious_ole);
     }
 }

@@ -39,6 +39,7 @@ pub struct ScanStats {
     pub add_header_total: AtomicU64,
     pub greylist_total: AtomicU64,
     pub soft_reject_total: AtomicU64,
+    pub quarantine_total: AtomicU64,
     pub reject_total: AtomicU64,
     pub learn_spam_total: AtomicU64,
     pub learn_ham_total: AtomicU64,
@@ -55,6 +56,7 @@ impl ScanStats {
             Action::AddHeader => self.add_header_total.fetch_add(1, Ordering::Relaxed),
             Action::Greylist => self.greylist_total.fetch_add(1, Ordering::Relaxed),
             Action::SoftReject => self.soft_reject_total.fetch_add(1, Ordering::Relaxed),
+            Action::Quarantine => self.quarantine_total.fetch_add(1, Ordering::Relaxed),
             Action::Reject => self.reject_total.fetch_add(1, Ordering::Relaxed),
         };
     }
@@ -72,6 +74,7 @@ impl ScanStats {
             add_header_total: self.add_header_total.load(Ordering::Relaxed),
             greylist_total: self.greylist_total.load(Ordering::Relaxed),
             soft_reject_total: self.soft_reject_total.load(Ordering::Relaxed),
+            quarantine_total: self.quarantine_total.load(Ordering::Relaxed),
             reject_total: self.reject_total.load(Ordering::Relaxed),
             learn_spam_total: self.learn_spam_total.load(Ordering::Relaxed),
             learn_ham_total: self.learn_ham_total.load(Ordering::Relaxed),
@@ -130,7 +133,8 @@ pub fn build_app_state(
         None => Arc::new(HickoryDnsResolver::from_system_conf()?),
     };
 
-    let mut engine = ScoringEngine::new(config.thresholds.clone(), config.weights.clone());
+    let mut engine = ScoringEngine::new(config.thresholds.clone(), config.weights.clone())
+        .with_force_actions(config.force_actions.clone());
     engine.add_rule(Arc::new(HeaderSanityRule));
     engine.add_rule(Arc::new(GuardRule::new(
         config.guard.clone(),
@@ -185,6 +189,7 @@ pub async fn serve(config: MxShieldConfig) -> Result<(), MxShieldError> {
     config.validate()?;
     let http_bind = config.server.bind.clone();
     let milter_bind = config.server.milter_bind.clone();
+    let milter_unix = config.server.milter_unix_socket.clone();
     let state = build_app_state(config, None)?;
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -205,6 +210,22 @@ pub async fn serve(config: MxShieldConfig) -> Result<(), MxShieldError> {
             }
         });
     }
+
+    #[cfg(unix)]
+    if let Some(msock) = milter_unix {
+        let _ = std::fs::remove_file(&msock);
+        let ulistener = tokio::net::UnixListener::bind(&msock)?;
+        tracing::info!(socket = %msock, "mxshield Milter Unix server listening");
+        let mstate = state.clone();
+        let mrx = shutdown_rx.clone();
+        tokio::spawn(async move {
+            if let Err(err) = milter::serve_milter_unix(ulistener, mstate, mrx).await {
+                tracing::error!(error = %err, "milter unix server exited with error");
+            }
+        });
+    }
+    #[cfg(not(unix))]
+    let _ = milter_unix;
 
     let listener = TcpListener::bind(&http_bind).await?;
     tracing::info!(bind = %http_bind, "mxshield HTTP server listening");
@@ -349,6 +370,10 @@ async fn handle_checkv2(
         .await
         .map_err(|err| (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))?;
     state.stats.record_action(verdict.action);
+    let _ = state
+        .bayes
+        .maybe_autolearn(&ctx.message, verdict.score, ctx.user.as_deref())
+        .await;
 
     let mut symbols = HashMap::with_capacity(verdict.symbols.len());
     for hit in verdict.symbols {
@@ -398,6 +423,10 @@ async fn handle_v1_scan(
         .await
         .map_err(|err| (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))?;
     state.stats.record_action(verdict.action);
+    let _ = state
+        .bayes
+        .maybe_autolearn(&ctx.message, verdict.score, ctx.user.as_deref())
+        .await;
     Ok(Json(verdict))
 }
 
@@ -536,6 +565,7 @@ pub struct StatsResponse {
     pub add_header_total: u64,
     pub greylist_total: u64,
     pub soft_reject_total: u64,
+    pub quarantine_total: u64,
     pub reject_total: u64,
     pub learn_spam_total: u64,
     pub learn_ham_total: u64,
@@ -550,12 +580,13 @@ async fn handle_stats(State(state): State<AppState>) -> Json<StatsResponse> {
 async fn handle_metrics(State(state): State<AppState>) -> impl IntoResponse {
     let s = state.stats.snapshot();
     let body = format!(
-        "# HELP mxshield_scans_total Total messages scanned.\n         # TYPE mxshield_scans_total counter\n         mxshield_scans_total {}\n         # HELP mxshield_actions_total Messages by verdict action.\n         # TYPE mxshield_actions_total counter\n         mxshield_actions_total{{action=\"accept\"}} {}\n         mxshield_actions_total{{action=\"add_header\"}} {}\n         mxshield_actions_total{{action=\"greylist\"}} {}\n         mxshield_actions_total{{action=\"soft_reject\"}} {}\n         mxshield_actions_total{{action=\"reject\"}} {}\n         # HELP mxshield_bayes_learns_total Messages trained in Bayes.\n         # TYPE mxshield_bayes_learns_total counter\n         mxshield_bayes_learns_total{{class=\"spam\"}} {}\n         mxshield_bayes_learns_total{{class=\"ham\"}} {}\n         # HELP mxshield_fuzzy_adds_total Fuzzy hashes recorded.\n         # TYPE mxshield_fuzzy_adds_total counter\n         mxshield_fuzzy_adds_total {}\n         # HELP mxshield_milter_sessions_total Total Milter TCP sessions accepted.\n         # TYPE mxshield_milter_sessions_total counter\n         mxshield_milter_sessions_total {}\n",
+        "# HELP mxshield_scans_total Total messages scanned.\n         # TYPE mxshield_scans_total counter\n         mxshield_scans_total {}\n         # HELP mxshield_actions_total Messages by verdict action.\n         # TYPE mxshield_actions_total counter\n         mxshield_actions_total{{action=\"accept\"}} {}\n         mxshield_actions_total{{action=\"add_header\"}} {}\n         mxshield_actions_total{{action=\"greylist\"}} {}\n         mxshield_actions_total{{action=\"soft_reject\"}} {}\n         mxshield_actions_total{{action=\"quarantine\"}} {}\n         mxshield_actions_total{{action=\"reject\"}} {}\n         # HELP mxshield_bayes_learns_total Messages trained in Bayes.\n         # TYPE mxshield_bayes_learns_total counter\n         mxshield_bayes_learns_total{{class=\"spam\"}} {}\n         mxshield_bayes_learns_total{{class=\"ham\"}} {}\n         # HELP mxshield_fuzzy_adds_total Fuzzy hashes recorded.\n         # TYPE mxshield_fuzzy_adds_total counter\n         mxshield_fuzzy_adds_total {}\n         # HELP mxshield_milter_sessions_total Total Milter TCP sessions accepted.\n         # TYPE mxshield_milter_sessions_total counter\n         mxshield_milter_sessions_total {}\n",
         s.scans_total,
         s.accept_total,
         s.add_header_total,
         s.greylist_total,
         s.soft_reject_total,
+        s.quarantine_total,
         s.reject_total,
         s.learn_spam_total,
         s.learn_ham_total,
@@ -851,5 +882,239 @@ mod tests {
         }
 
         let _ = tx.send(true);
+    }
+
+    #[tokio::test]
+    async fn live_milter_quarantine_chgheader_macros_pooling_and_unix_socket() {
+        use mxshield_core::{ForceActionRule, HeaderChange};
+
+        let mut cfg = MxShieldConfig::default();
+        cfg.auth.dnsbl_zones.clear();
+        cfg.auth.surbl_zones.clear();
+        cfg.guard.enabled = true;
+        cfg.guard.allow_ips.clear();
+        cfg.guard.greylist_delay_secs = 0;
+        cfg.force_actions.push(ForceActionRule {
+            name: "quarantine_missing_from".into(),
+            expression: "MISSING_FROM".into(),
+            action: Action::Quarantine,
+            priority: 10,
+            message: Some("Quarantined: missing From header".into()),
+            header_changes: vec![
+                HeaderChange::Change {
+                    index: 1,
+                    name: "Subject".into(),
+                    value: "[QUARANTINE] Rewritten".into(),
+                },
+                HeaderChange::Delete {
+                    index: 1,
+                    name: "X-Unwanted".into(),
+                },
+            ],
+        });
+
+        let dns = Arc::new(MockDnsResolver::default());
+        let state = build_app_state(cfg, Some(dns)).expect("state");
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let (tx, rx) = watch::channel(false);
+
+        tokio::spawn(async move {
+            let _ = milter::serve_milter(listener, state.clone(), rx).await;
+        });
+
+        // Pooled TCP connection sending:
+        //  (1) Aborted transaction (SMFIC_ABORT)
+        //  (2) Message 1 with SMFIC_MACRO {auth_authen} -> Quarantine + CHGHEADER + DELHEADER + ACCEPT
+        //  (3) Message 2 on SAME connection (clean message) -> ACCEPT
+        {
+            let mut sock = TcpStream::connect(addr).await.expect("connect");
+
+            // OPTNEG
+            let mut opt_data = Vec::new();
+            opt_data.extend_from_slice(&milter::MILTER_VERSION.to_be_bytes());
+            opt_data.extend_from_slice(
+                &(milter::SMFIF_ADDHDRS
+                    | milter::SMFIF_CHGBODY
+                    | milter::SMFIF_CHGHDRS
+                    | milter::SMFIF_QUARANTINE)
+                    .to_be_bytes(),
+            );
+            opt_data.extend_from_slice(&0u32.to_be_bytes());
+            MilterPacket::new(MilterCommand::OptNeg as u8, opt_data)
+                .write_to(&mut sock)
+                .await
+                .expect("optneg");
+            let opt_reply = MilterPacket::read_from(&mut sock)
+                .await
+                .expect("read")
+                .expect("pkt");
+            assert_eq!(opt_reply.cmd, MilterReply::OptNeg as u8);
+            let offered_actions = u32::from_be_bytes([
+                opt_reply.data[4],
+                opt_reply.data[5],
+                opt_reply.data[6],
+                opt_reply.data[7],
+            ]);
+            assert_ne!(offered_actions & milter::SMFIF_QUARANTINE, 0);
+            assert_ne!(offered_actions & milter::SMFIF_CHGHDRS, 0);
+
+            // Connect
+            let mut conn_data = b"mx.client.test\x004".to_vec();
+            conn_data.extend_from_slice(&2525u16.to_be_bytes());
+            conn_data.extend_from_slice(b"203.0.113.5\0");
+            MilterPacket::new(MilterCommand::Connect as u8, conn_data)
+                .write_to(&mut sock)
+                .await
+                .expect("connect");
+            let _ = MilterPacket::read_from(&mut sock).await.expect("r");
+
+            // Aborted transaction
+            MilterPacket::new(
+                MilterCommand::Mail as u8,
+                b"<aborted@example.com>\0".to_vec(),
+            )
+            .write_to(&mut sock)
+            .await
+            .expect("mail");
+            let _ = MilterPacket::read_from(&mut sock).await.expect("r");
+            MilterPacket::new(MilterCommand::Abort as u8, Vec::new())
+                .write_to(&mut sock)
+                .await
+                .expect("abort");
+
+            // Message 1: Macro + missing From -> Quarantine + CHGHEADER + DELHEADER + ACCEPT
+            MilterPacket::new(
+                MilterCommand::Macro as u8,
+                b"M{auth_authen}\0alice@corp.example\0{i}\0Q12345\0".to_vec(),
+            )
+            .write_to(&mut sock)
+            .await
+            .expect("macro");
+            MilterPacket::new(
+                MilterCommand::Mail as u8,
+                b"<alice@corp.example>\0".to_vec(),
+            )
+            .write_to(&mut sock)
+            .await
+            .expect("mail");
+            let _ = MilterPacket::read_from(&mut sock).await.expect("r");
+            MilterPacket::new(MilterCommand::Header as u8, b"Subject\0Original\0".to_vec())
+                .write_to(&mut sock)
+                .await
+                .expect("hdr");
+            let _ = MilterPacket::read_from(&mut sock).await.expect("r");
+            MilterPacket::new(MilterCommand::BodyEob as u8, Vec::new())
+                .write_to(&mut sock)
+                .await
+                .expect("eob");
+
+            let mut saw_quarantine = false;
+            let mut chg_count = 0usize;
+            let final_cmd = loop {
+                let p = MilterPacket::read_from(&mut sock)
+                    .await
+                    .expect("r")
+                    .expect("p");
+                if p.cmd == MilterReply::AddHeader as u8 {
+                    continue;
+                }
+                if p.cmd == MilterReply::ChangeHeader as u8 {
+                    chg_count += 1;
+                } else if p.cmd == MilterReply::Quarantine as u8 {
+                    saw_quarantine = true;
+                    let reason = String::from_utf8_lossy(&p.data);
+                    assert!(reason.contains("Quarantined: missing From header"));
+                } else {
+                    break p.cmd;
+                }
+            };
+            assert!(saw_quarantine, "expected SMFIR_QUARANTINE");
+            assert_eq!(chg_count, 2, "expected CHGHEADER + DELHEADER");
+            assert_eq!(final_cmd, MilterReply::Accept as u8);
+
+            // Message 2 on SAME pooled TCP connection (has From/Date/Message-ID -> Accept without quarantine)
+            MilterPacket::new(MilterCommand::Mail as u8, b"<bob@corp.example>\0".to_vec())
+                .write_to(&mut sock)
+                .await
+                .expect("mail2");
+            let _ = MilterPacket::read_from(&mut sock).await.expect("r");
+            for hdr in [
+                b"From\0Bob <bob@corp.example>\0".as_slice(),
+                b"Date\0Fri, 18 Dec 2026 12:00:00 +0000\0".as_slice(),
+                b"Message-ID\0<pool2@corp.example>\0".as_slice(),
+                b"Subject\0Pooled OK\0".as_slice(),
+            ] {
+                MilterPacket::new(MilterCommand::Header as u8, hdr.to_vec())
+                    .write_to(&mut sock)
+                    .await
+                    .expect("hdr2");
+                let _ = MilterPacket::read_from(&mut sock).await.expect("r");
+            }
+            MilterPacket::new(MilterCommand::BodyEob as u8, Vec::new())
+                .write_to(&mut sock)
+                .await
+                .expect("eob2");
+
+            let mut saw_q2 = false;
+            let final_cmd2 = loop {
+                let p = MilterPacket::read_from(&mut sock)
+                    .await
+                    .expect("r")
+                    .expect("p");
+                if p.cmd == MilterReply::AddHeader as u8 {
+                    continue;
+                }
+                if p.cmd == MilterReply::Quarantine as u8 {
+                    saw_q2 = true;
+                } else {
+                    break p.cmd;
+                }
+            };
+            assert!(!saw_q2, "second pooled message should not be quarantined");
+            assert_eq!(final_cmd2, MilterReply::Accept as u8);
+
+            MilterPacket::new(MilterCommand::Quit as u8, Vec::new())
+                .write_to(&mut sock)
+                .await
+                .expect("quit");
+        }
+
+        let _ = tx.send(true);
+
+        // Live Unix domain socket Milter test
+        #[cfg(unix)]
+        {
+            use tokio::net::{UnixListener, UnixStream};
+
+            let sock_path =
+                std::env::temp_dir().join(format!("mxshield_milter_{}.sock", std::process::id()));
+            let _ = std::fs::remove_file(&sock_path);
+            let ulistener = UnixListener::bind(&sock_path).expect("bind unix milter");
+            let ustate = test_state();
+            let (utx, urx) = watch::channel(false);
+            tokio::spawn(async move {
+                let _ = milter::serve_milter_unix(ulistener, ustate, urx).await;
+            });
+
+            let mut usock = UnixStream::connect(&sock_path).await.expect("connect unix");
+            MilterPacket::new(MilterCommand::OptNeg as u8, vec![0; 12])
+                .write_to(&mut usock)
+                .await
+                .expect("optneg unix");
+            let reply = MilterPacket::read_from(&mut usock)
+                .await
+                .expect("r")
+                .expect("p");
+            assert_eq!(reply.cmd, MilterReply::OptNeg as u8);
+
+            MilterPacket::new(MilterCommand::Quit as u8, Vec::new())
+                .write_to(&mut usock)
+                .await
+                .expect("quit unix");
+            let _ = utx.send(true);
+            let _ = std::fs::remove_file(&sock_path);
+        }
     }
 }

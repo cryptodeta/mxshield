@@ -2,6 +2,7 @@
 //! and parallel DNSBL/RBL/URIBL reputation checks for mxshield.
 
 pub mod arc;
+pub mod bimi;
 pub mod dkim;
 pub mod dmarc;
 pub mod dns;
@@ -15,13 +16,19 @@ use mxshield_core::config::AuthConfig;
 use mxshield_core::{MxShieldError, Rule, ScanContext, SymbolHit};
 
 pub use arc::{sign_arc_set, verify_arc, ArcResult};
+pub use bimi::{
+    dmarc_meets_bimi_precondition, evaluate_bimi, parse_bimi_record, parse_bimi_selector_header,
+    validate_bimi_url, validate_svg_tiny_ps, BimiEvaluation, BimiRecord, BimiStatus,
+    DEFAULT_BIMI_SELECTOR,
+};
 pub use dkim::{
     verify_dkim, verify_dkim_at, Canonicalization, DkimPublicKey, DkimResult, DkimSigner,
     DkimSigningKey, DkimStatus, SigningAlgorithm,
 };
 pub use dmarc::{
-    domains_aligned, evaluate_dmarc, organizational_domain, AlignmentMode, DmarcEvaluation,
-    DmarcPolicy, DmarcRecord, DmarcRuaEvent,
+    apply_pct_sampling, domains_aligned, evaluate_dmarc, evaluate_dmarc_with_sample,
+    generate_rua_aggregate_xml, generate_rua_aggregate_xml_gz, organizational_domain,
+    AlignmentMode, DmarcEvaluation, DmarcPolicy, DmarcRecord, DmarcRuaEvent, RuaReportMetadata,
 };
 pub use dns::{DnsResolver, HickoryDnsResolver, MockDnsResolver, DEFAULT_DNS_TIMEOUT};
 pub use dnsbl::{check_dnsbl_parallel, check_uribl_parallel, reverse_ipv4, reverse_ipv6};
@@ -132,6 +139,7 @@ impl Rule for AuthAndReputationRule {
         }
 
         // 3. DMARC (RFC 7489)
+        let mut dmarc_eval: Option<DmarcEvaluation> = None;
         if self.config.check_dmarc {
             if let Some(fdom) = from_domain.as_deref() {
                 let eval = evaluate_dmarc(
@@ -145,7 +153,7 @@ impl Rule for AuthAndReputationRule {
                 )
                 .await;
 
-                if let Some(evt) = eval.rua_event {
+                if let Some(evt) = eval.rua_event.clone() {
                     if let Ok(mut guard) = self.rua_events.write() {
                         guard.push(evt);
                     }
@@ -171,7 +179,82 @@ impl Rule for AuthAndReputationRule {
                             )
                             .with_option(fdom),
                         );
+                        if eval.applied_policy == DmarcPolicy::Quarantine {
+                            hits.push(
+                                SymbolHit::new(
+                                    "DMARC_POLICY_QUARANTINE",
+                                    0.0,
+                                    "DMARC applied policy requests quarantine",
+                                )
+                                .with_option(fdom),
+                            );
+                        } else if eval.applied_policy == DmarcPolicy::Reject {
+                            hits.push(
+                                SymbolHit::new(
+                                    "DMARC_POLICY_REJECT",
+                                    0.0,
+                                    "DMARC applied policy requests reject",
+                                )
+                                .with_option(fdom),
+                            );
+                        }
                     }
+                }
+                dmarc_eval = Some(eval);
+            }
+        }
+
+        // 3b. BIMI (draft-ietf-brand-indicators-for-message-identification)
+        if self.config.check_bimi {
+            if let (Some(fdom), Some(ref deval)) = (from_domain.as_deref(), dmarc_eval) {
+                let selector = ctx
+                    .message
+                    .header("bimi-selector")
+                    .and_then(parse_bimi_selector_header);
+                let bimi = evaluate_bimi(
+                    self.dns.as_ref(),
+                    fdom,
+                    selector.as_deref(),
+                    deval,
+                    self.config.bimi_require_vmc,
+                )
+                .await;
+                match bimi.status {
+                    BimiStatus::Pass => {
+                        let mut hit = SymbolHit::new(
+                            "BIMI_PASS",
+                            -0.1,
+                            "Valid BIMI indicator record with DMARC enforcement",
+                        )
+                        .with_option(fdom);
+                        if let Some(rec) = &bimi.record {
+                            if let Some(l) = &rec.logo_url {
+                                hit = hit.with_option(format!("l={l}"));
+                            }
+                            if let Some(a) = &rec.authority_url {
+                                hit = hit.with_option(format!("a={a}"));
+                            }
+                        }
+                        hits.push(hit);
+                    }
+                    BimiStatus::Fail => {
+                        let reason = bimi.reason.as_deref().unwrap_or("invalid BIMI record");
+                        hits.push(
+                            SymbolHit::new(
+                                "BIMI_FAIL",
+                                0.5,
+                                format!("BIMI validation failed: {reason}"),
+                            )
+                            .with_option(fdom),
+                        );
+                    }
+                    BimiStatus::None => {
+                        hits.push(
+                            SymbolHit::new("BIMI_NONE", 0.0, "No BIMI record published")
+                                .with_option(fdom),
+                        );
+                    }
+                    BimiStatus::Declined | BimiStatus::Skipped | BimiStatus::TempError => {}
                 }
             }
         }
@@ -467,5 +550,165 @@ mod tests {
         .await;
         assert_eq!(uri_hits.len(), 1);
         assert_eq!(uri_hits[0].name, "URIBL_LISTED");
+    }
+
+    #[tokio::test]
+    async fn dmarc_psl_subdomain_policy_pct_sampling_and_rua_xml_report() {
+        // Public Suffix List matching (2-label ccTLDs + private suffixes)
+        assert_eq!(organizational_domain("mail.dept.bank.co.uk"), "bank.co.uk");
+        assert_eq!(organizational_domain("sub.corp.com.bd"), "corp.com.bd");
+        assert_eq!(
+            organizational_domain("app.myteam.github.io"),
+            "myteam.github.io"
+        );
+
+        let dns = MockDnsResolver::default();
+        dns.add_txt(
+            "_dmarc.corp.com.bd",
+            vec!["v=DMARC1; p=reject; sp=quarantine; pct=50; rua=mailto:dmarc@corp.com.bd".into()],
+        );
+
+        // Subdomain uses sp=quarantine; sample_bucket=10 (< 50) applies quarantine
+        let eval_applied = evaluate_dmarc_with_sample(
+            &dns,
+            "mail.corp.com.bd",
+            Some("other.example"),
+            SpfResult::Fail,
+            &[],
+            Some(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 9))),
+            true,
+            10,
+        )
+        .await;
+        assert!(!eval_applied.pass);
+        assert_eq!(eval_applied.policy, DmarcPolicy::Quarantine);
+        assert_eq!(eval_applied.applied_policy, DmarcPolicy::Quarantine);
+        assert!(!eval_applied.sampled_out);
+
+        // sample_bucket=75 (>= 50) downgrades quarantine -> none per RFC 7489 §6.6.4
+        let eval_sampled = evaluate_dmarc_with_sample(
+            &dns,
+            "mail.corp.com.bd",
+            Some("other.example"),
+            SpfResult::Fail,
+            &[],
+            Some(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 9))),
+            true,
+            75,
+        )
+        .await;
+        assert_eq!(eval_sampled.applied_policy, DmarcPolicy::None);
+        assert!(eval_sampled.sampled_out);
+
+        // Generate RFC 7489 aggregate XML & gzip report
+        let rec = eval_applied.record.clone().expect("record");
+        let events: Vec<DmarcRuaEvent> = [eval_applied.rua_event, eval_sampled.rua_event]
+            .into_iter()
+            .flatten()
+            .collect();
+        let meta = RuaReportMetadata {
+            org_name: "Mailox MX".into(),
+            email: "postmaster@mailox.example".into(),
+            report_id: "rep-2026-12-18".into(),
+            begin_unix: 1_766_016_000,
+            end_unix: 1_766_102_400,
+        };
+        let xml = generate_rua_aggregate_xml(&meta, "corp.com.bd", &rec, &events);
+        assert!(xml.contains("<feedback>"));
+        assert!(xml.contains("<org_name>Mailox MX</org_name>"));
+        assert!(xml.contains("<sp>quarantine</sp>"));
+        assert!(xml.contains("<pct>50</pct>"));
+        assert!(xml.contains("<source_ip>198.51.100.9</source_ip>"));
+        assert!(xml.contains("<disposition>quarantine</disposition>"));
+        assert!(xml.contains("<disposition>none</disposition>"));
+
+        let gz =
+            generate_rua_aggregate_xml_gz(&meta, "corp.com.bd", &rec, &events).expect("gzip xml");
+        assert!(gz.starts_with(&[0x1f, 0x8b]), "expected gzip magic header");
+    }
+
+    #[tokio::test]
+    async fn bimi_dns_lookup_dmarc_precondition_url_and_svg_tiny_ps_validation() {
+        let dns = MockDnsResolver::default();
+        dns.add_txt(
+            "_dmarc.brand.example",
+            vec!["v=DMARC1; p=reject; pct=100".into()],
+        );
+        dns.add_txt(
+            "default._bimi.brand.example",
+            vec!["v=BIMI1; l=https://cdn.brand.example/logo.svg; a=https://cdn.brand.example/vmc.pem".into()],
+        );
+        dns.add_txt(
+            "_dmarc.weak.example",
+            vec!["v=DMARC1; p=none; pct=100".into()],
+        );
+        dns.add_txt(
+            "default._bimi.weak.example",
+            vec!["v=BIMI1; l=https://cdn.weak.example/logo.svg;".into()],
+        );
+        dns.add_txt(
+            "_dmarc.badurl.example",
+            vec!["v=DMARC1; p=quarantine; pct=100".into()],
+        );
+        dns.add_txt(
+            "default._bimi.badurl.example",
+            vec!["v=BIMI1; l=http://insecure.badurl.example/logo.svg;".into()],
+        );
+
+        // 1. Valid DMARC p=reject + valid BIMI record -> Pass
+        let dmarc_pass = evaluate_dmarc(
+            &dns,
+            "mail.brand.example",
+            Some("brand.example"),
+            SpfResult::Pass,
+            &[],
+            None,
+            false,
+        )
+        .await;
+        assert!(dmarc_pass.pass);
+        let bimi_ok = evaluate_bimi(&dns, "mail.brand.example", None, &dmarc_pass, true).await;
+        assert_eq!(bimi_ok.status, BimiStatus::Pass);
+        assert_eq!(bimi_ok.domain, "brand.example");
+
+        // 2. DMARC p=none fails precondition -> Skipped
+        let dmarc_none = evaluate_dmarc(
+            &dns,
+            "weak.example",
+            Some("weak.example"),
+            SpfResult::Pass,
+            &[],
+            None,
+            false,
+        )
+        .await;
+        let bimi_skip = evaluate_bimi(&dns, "weak.example", None, &dmarc_none, false).await;
+        assert_eq!(bimi_skip.status, BimiStatus::Skipped);
+
+        // 3. Non-HTTPS logo URL -> Fail
+        let dmarc_q = evaluate_dmarc(
+            &dns,
+            "badurl.example",
+            Some("badurl.example"),
+            SpfResult::Pass,
+            &[],
+            None,
+            false,
+        )
+        .await;
+        let bimi_bad = evaluate_bimi(&dns, "badurl.example", None, &dmarc_q, false).await;
+        assert_eq!(bimi_bad.status, BimiStatus::Fail);
+
+        // 4. SVG Tiny PS profile validator
+        let good_svg = r#"<svg version="1.2" baseProfile="tiny-ps" xmlns="http://www.w3.org/2000/svg"><title>Brand</title><rect width="10" height="10"/></svg>"#;
+        assert!(validate_svg_tiny_ps(good_svg).is_ok());
+        let bad_svg = r#"<svg version="1.2" baseProfile="tiny-ps"><title>X</title><script>alert(1)</script></svg>"#;
+        assert!(validate_svg_tiny_ps(bad_svg).is_err());
+
+        // 5. Selector header parser
+        assert_eq!(
+            parse_bimi_selector_header("v=BIMI1; s=brand2026;").as_deref(),
+            Some("brand2026")
+        );
     }
 }

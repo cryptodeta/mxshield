@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::sync::RwLock;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use mxshield_core::MxShieldError;
@@ -25,7 +25,14 @@ pub struct TokenCounts {
     pub ham: u64,
 }
 
-/// Pluggable persistence backend for Bayesian token frequencies (supports global & per-user scopes).
+fn current_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// Pluggable persistence backend for Bayesian token frequencies (supports global & per-user scopes,
+/// token TTL expiration, and cardinality capping).
 #[async_trait]
 pub trait BayesStore: Send + Sync {
     /// Record a learned spam or ham document and increment its token counts in the given scope.
@@ -34,6 +41,18 @@ pub trait BayesStore: Send + Sync {
         scope: &str,
         is_spam: bool,
         tokens: &[String],
+    ) -> Result<BayesTotals, MxShieldError> {
+        self.learn_at(scope, is_spam, tokens, current_unix_secs())
+            .await
+    }
+
+    /// Record a learned spam or ham document at an explicit unix timestamp (for deterministic TTL expiry).
+    async fn learn_at(
+        &self,
+        scope: &str,
+        is_spam: bool,
+        tokens: &[String],
+        now_unix: u64,
     ) -> Result<BayesTotals, MxShieldError>;
 
     /// Fetch spam/ham counts for a batch of tokens in the given scope.
@@ -45,27 +64,55 @@ pub trait BayesStore: Send + Sync {
 
     /// Fetch total learned spam and ham document counts in the given scope.
     async fn get_totals(&self, scope: &str) -> Result<BayesTotals, MxShieldError>;
+
+    /// Expire tokens older than `now_unix - ttl_secs` and prune least-recently-seen tokens
+    /// if the scope exceeds `max_tokens`. Returns the number of tokens removed.
+    async fn expire_tokens(
+        &self,
+        scope: &str,
+        now_unix: u64,
+        ttl_secs: u64,
+        max_tokens: usize,
+    ) -> Result<u64, MxShieldError>;
 }
 
-/// Thread-safe in-memory BayesStore for standalone deployments and testing.
+/// Thread-safe in-memory BayesStore with per-token last-seen timestamps for TTL & LRU expiry.
 #[derive(Debug, Default)]
 pub struct InMemoryBayesStore {
     scopes: RwLock<HashMap<String, InMemoryScope>>,
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+struct StoredToken {
+    counts: TokenCounts,
+    last_seen_unix: u64,
+}
+
 #[derive(Debug, Default)]
 struct InMemoryScope {
     totals: BayesTotals,
-    tokens: HashMap<String, TokenCounts>,
+    tokens: HashMap<String, StoredToken>,
+}
+
+impl InMemoryBayesStore {
+    /// Return the number of distinct tokens currently stored in `scope`.
+    pub fn token_count(&self, scope: &str) -> usize {
+        self.scopes
+            .read()
+            .ok()
+            .and_then(|g| g.get(scope).map(|s| s.tokens.len()))
+            .unwrap_or(0)
+    }
 }
 
 #[async_trait]
 impl BayesStore for InMemoryBayesStore {
-    async fn learn(
+    async fn learn_at(
         &self,
         scope: &str,
         is_spam: bool,
         tokens: &[String],
+        now_unix: u64,
     ) -> Result<BayesTotals, MxShieldError> {
         let mut guard = self
             .scopes
@@ -80,10 +127,11 @@ impl BayesStore for InMemoryBayesStore {
         for tok in tokens {
             let entry = state.tokens.entry(tok.clone()).or_default();
             if is_spam {
-                entry.spam += 1;
+                entry.counts.spam += 1;
             } else {
-                entry.ham += 1;
+                entry.counts.ham += 1;
             }
+            entry.last_seen_unix = entry.last_seen_unix.max(now_unix);
         }
         Ok(state.totals)
     }
@@ -100,8 +148,8 @@ impl BayesStore for InMemoryBayesStore {
         let mut out = HashMap::with_capacity(tokens.len());
         if let Some(state) = guard.get(scope) {
             for tok in tokens {
-                if let Some(&counts) = state.tokens.get(tok) {
-                    out.insert(tok.clone(), counts);
+                if let Some(stored) = state.tokens.get(tok) {
+                    out.insert(tok.clone(), stored.counts);
                 }
             }
         }
@@ -117,13 +165,59 @@ impl BayesStore for InMemoryBayesStore {
             .get(scope)
             .map_or(BayesTotals::default(), |s| s.totals))
     }
+
+    async fn expire_tokens(
+        &self,
+        scope: &str,
+        now_unix: u64,
+        ttl_secs: u64,
+        max_tokens: usize,
+    ) -> Result<u64, MxShieldError> {
+        let mut guard = self
+            .scopes
+            .write()
+            .map_err(|_| MxShieldError::Store("in-memory bayes lock poisoned".into()))?;
+        let Some(state) = guard.get_mut(scope) else {
+            return Ok(0);
+        };
+
+        let mut removed = 0u64;
+        if ttl_secs > 0 {
+            let cutoff = now_unix.saturating_sub(ttl_secs);
+            let before = state.tokens.len();
+            state.tokens.retain(|_, v| v.last_seen_unix >= cutoff);
+            removed += (before - state.tokens.len()) as u64;
+        }
+
+        if max_tokens > 0 && state.tokens.len() > max_tokens {
+            // Evict oldest / least informative (common) tokens first, modeled on Rspamd bayes_expiry.lua
+            let excess = state.tokens.len() - max_tokens;
+            let mut order: Vec<(String, u64, u64)> = state
+                .tokens
+                .iter()
+                .map(|(k, v)| {
+                    let diff = v.counts.spam.abs_diff(v.counts.ham);
+                    (k.clone(), v.last_seen_unix, diff)
+                })
+                .collect();
+            order.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.2.cmp(&b.2)));
+            for (tok, _, _) in order.into_iter().take(excess) {
+                if state.tokens.remove(&tok).is_some() {
+                    removed += 1;
+                }
+            }
+        }
+
+        Ok(removed)
+    }
 }
 
-/// Valkey / Redis backed BayesStore using hash maps for horizontal scalability.
+/// Valkey / Redis backed BayesStore using hash maps and a sorted-set timestamp index for TTL expiry.
 #[derive(Debug, Clone)]
 pub struct RedisBayesStore {
     client: redis::Client,
     key_prefix: String,
+    default_ttl_secs: i64,
 }
 
 impl RedisBayesStore {
@@ -134,6 +228,7 @@ impl RedisBayesStore {
         Ok(Self {
             client,
             key_prefix: key_prefix.into(),
+            default_ttl_secs: 30 * 86_400,
         })
     }
 
@@ -149,6 +244,10 @@ impl RedisBayesStore {
         format!("{}:{scope}:ham_tokens", self.key_prefix)
     }
 
+    fn token_ts_key(&self, scope: &str) -> String {
+        format!("{}:{scope}:token_ts", self.key_prefix)
+    }
+
     async fn conn(&self) -> Result<redis::aio::MultiplexedConnection, MxShieldError> {
         tokio::time::timeout(
             REDIS_TIMEOUT,
@@ -162,11 +261,12 @@ impl RedisBayesStore {
 
 #[async_trait]
 impl BayesStore for RedisBayesStore {
-    async fn learn(
+    async fn learn_at(
         &self,
         scope: &str,
         is_spam: bool,
         tokens: &[String],
+        now_unix: u64,
     ) -> Result<BayesTotals, MxShieldError> {
         let mut conn = self.conn().await?;
         let totals_key = self.totals_key(scope);
@@ -175,12 +275,18 @@ impl BayesStore for RedisBayesStore {
         } else {
             self.ham_tokens_key(scope)
         };
+        let ts_key = self.token_ts_key(scope);
         let doc_field = if is_spam { "spam" } else { "ham" };
 
         let mut pipe = redis::pipe();
         pipe.hincr(&totals_key, doc_field, 1_i64);
         for tok in tokens {
             pipe.hincr(&token_key, tok, 1_i64);
+            pipe.zadd(&ts_key, tok, now_unix as f64);
+        }
+        if self.default_ttl_secs > 0 {
+            pipe.expire(&token_key, self.default_ttl_secs);
+            pipe.expire(&ts_key, self.default_ttl_secs);
         }
         tokio::time::timeout(REDIS_TIMEOUT, pipe.query_async::<()>(&mut conn))
             .await
@@ -240,5 +346,66 @@ impl BayesStore for RedisBayesStore {
             spam_docs: spam_docs.unwrap_or(0),
             ham_docs: ham_docs.unwrap_or(0),
         })
+    }
+
+    async fn expire_tokens(
+        &self,
+        scope: &str,
+        now_unix: u64,
+        ttl_secs: u64,
+        max_tokens: usize,
+    ) -> Result<u64, MxShieldError> {
+        let mut conn = self.conn().await?;
+        let ts_key = self.token_ts_key(scope);
+        let spam_key = self.spam_tokens_key(scope);
+        let ham_key = self.ham_tokens_key(scope);
+
+        let mut stale: Vec<String> = Vec::new();
+        if ttl_secs > 0 {
+            let cutoff = now_unix.saturating_sub(ttl_secs) as f64;
+            let expired: Vec<String> = tokio::time::timeout(
+                REDIS_TIMEOUT,
+                conn.zrangebyscore(&ts_key, f64::NEG_INFINITY, cutoff),
+            )
+            .await
+            .map_err(|_| MxShieldError::Store("redis bayes expire zrange timed out".into()))?
+            .map_err(|err| MxShieldError::Store(format!("redis bayes expire failed: {err}")))?;
+            stale.extend(expired);
+        }
+
+        if max_tokens > 0 {
+            let total: usize = tokio::time::timeout(REDIS_TIMEOUT, conn.zcard(&ts_key))
+                .await
+                .map_err(|_| MxShieldError::Store("redis bayes zcard timed out".into()))?
+                .map_err(|err| MxShieldError::Store(format!("redis bayes zcard failed: {err}")))?;
+            if total > max_tokens {
+                let excess = isize::try_from(total - max_tokens).unwrap_or(isize::MAX);
+                let oldest: Vec<String> =
+                    tokio::time::timeout(REDIS_TIMEOUT, conn.zrange(&ts_key, 0, excess - 1))
+                        .await
+                        .map_err(|_| MxShieldError::Store("redis bayes zrange timed out".into()))?
+                        .map_err(|err| {
+                            MxShieldError::Store(format!("redis bayes zrange failed: {err}"))
+                        })?;
+                stale.extend(oldest);
+            }
+        }
+
+        if stale.is_empty() {
+            return Ok(0);
+        }
+
+        let mut pipe = redis::pipe();
+        for tok in &stale {
+            pipe.hdel(&spam_key, tok);
+            pipe.hdel(&ham_key, tok);
+            pipe.zrem(&ts_key, tok);
+        }
+        tokio::time::timeout(REDIS_TIMEOUT, pipe.query_async::<()>(&mut conn))
+            .await
+            .map_err(|_| MxShieldError::Store("redis bayes prune pipe timed out".into()))?
+            .map_err(|err| MxShieldError::Store(format!("redis bayes prune failed: {err}")))?;
+
+        Ok(stale.len() as u64)
     }
 }

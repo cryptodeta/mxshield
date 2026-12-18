@@ -1,4 +1,5 @@
-//! Bounded ZIP and OOXML (.docx, .xlsx, .xlsm, .docm, .pptx) security inspector.
+//! Bounded ZIP and OOXML (.docx, .xlsx, .xlsm, .docm, .pptx) security inspector
+//! with recursive nested archive depth capping.
 
 use std::io::{Cursor, Read};
 use std::path::Path;
@@ -8,6 +9,9 @@ use crate::ole2::{inspect_ole2, Ole2Findings};
 
 const MAX_XML_INSPECT_BYTES: u64 = 512 * 1024;
 const MAX_VBA_BIN_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_NESTED_ZIP_BYTES: u64 = 8 * 1024 * 1024;
+/// Default maximum nested archive recursion depth.
+pub const DEFAULT_MAX_ARCHIVE_DEPTH: usize = 3;
 
 const DDE_PATTERNS: &[&str] = &[
     "ddeauto",
@@ -31,16 +35,52 @@ pub struct ArchiveFindings {
     pub dde_entries: Vec<String>,
     pub has_encrypted_entry: bool,
     pub zip_bomb_suspected: bool,
+    pub nested_depth_exceeded: bool,
     pub ole2_macro_details: Option<Ole2Findings>,
 }
 
 /// Inspect a ZIP or OOXML archive buffer for macros, DDE injection, dangerous payloads,
-/// external XML relationships, encryption, and zip bombs (with strict size/ratio bounds).
+/// external XML relationships, encryption, nested archives, and zip bombs.
 pub fn inspect_zip_or_ooxml(
     data: &[u8],
     max_entries: usize,
     max_ratio: f64,
     max_uncompressed_bytes: u64,
+) -> Option<ArchiveFindings> {
+    inspect_zip_or_ooxml_with_depth(
+        data,
+        max_entries,
+        max_ratio,
+        max_uncompressed_bytes,
+        DEFAULT_MAX_ARCHIVE_DEPTH,
+    )
+}
+
+/// Inspect a ZIP or OOXML archive buffer with an explicit nested recursion depth cap.
+pub fn inspect_zip_or_ooxml_with_depth(
+    data: &[u8],
+    max_entries: usize,
+    max_ratio: f64,
+    max_uncompressed_bytes: u64,
+    max_depth: usize,
+) -> Option<ArchiveFindings> {
+    inspect_zip_recursive(
+        data,
+        max_entries,
+        max_ratio,
+        max_uncompressed_bytes,
+        0,
+        max_depth,
+    )
+}
+
+fn inspect_zip_recursive(
+    data: &[u8],
+    max_entries: usize,
+    max_ratio: f64,
+    max_uncompressed_bytes: u64,
+    depth: usize,
+    max_depth: usize,
 ) -> Option<ArchiveFindings> {
     let cursor = Cursor::new(data);
     let mut archive = zip::ZipArchive::new(cursor).ok()?;
@@ -101,6 +141,43 @@ pub fn inspect_zip_or_ooxml(
             if is_dangerous_extension(&ext) || has_double_extension(&name) {
                 findings.dangerous_entries.push(name.clone());
             }
+        }
+
+        // Bounded recursion into nested ZIP / OOXML archives
+        if ext_is("zip") || ext_is("docx") || ext_is("docm") || ext_is("xlsx") || ext_is("xlsm") {
+            if depth >= max_depth {
+                findings.nested_depth_exceeded = true;
+                continue;
+            }
+            let mut nested_buf = Vec::new();
+            if file
+                .take(MAX_NESTED_ZIP_BYTES)
+                .read_to_end(&mut nested_buf)
+                .is_ok()
+            {
+                if let Some(sub) = inspect_zip_recursive(
+                    &nested_buf,
+                    max_entries,
+                    max_ratio,
+                    max_uncompressed_bytes,
+                    depth + 1,
+                    max_depth,
+                ) {
+                    findings.has_vba_macro |= sub.has_vba_macro;
+                    findings.vba_entries.extend(sub.vba_entries);
+                    findings.dangerous_entries.extend(sub.dangerous_entries);
+                    findings.has_external_template |= sub.has_external_template;
+                    findings.has_dde_injection |= sub.has_dde_injection;
+                    findings.dde_entries.extend(sub.dde_entries);
+                    findings.has_encrypted_entry |= sub.has_encrypted_entry;
+                    findings.zip_bomb_suspected |= sub.zip_bomb_suspected;
+                    findings.nested_depth_exceeded |= sub.nested_depth_exceeded;
+                    if findings.ole2_macro_details.is_none() {
+                        findings.ole2_macro_details = sub.ole2_macro_details;
+                    }
+                }
+            }
+            continue;
         }
 
         if ext_is("rels") {

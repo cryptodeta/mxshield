@@ -1,6 +1,7 @@
 //! Greylisting (with IP-prefix triplets and auto-whitelisting), sliding-window
 //! rate limiting, outbound reply-chain whitelisting, and allow/block lists for mxshield.
 
+pub mod multimap;
 pub mod store;
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -13,6 +14,7 @@ use mxshield_core::mime::extract_email_domain;
 use mxshield_core::{MxShieldError, Rule, ScanContext, SymbolHit};
 use serde::{Deserialize, Serialize};
 
+pub use multimap::{domain_matches_pattern, ip_matches_pattern, MultimapEngine, MultimapRule};
 pub use store::{GuardStore, InMemoryGuardStore, RedisGuardStore};
 
 /// Outcome of a greylisting check.
@@ -145,6 +147,7 @@ fn current_unix_secs() -> u64 {
 pub struct GuardRule {
     config: GuardConfig,
     store: Arc<dyn GuardStore>,
+    multimaps: MultimapEngine,
 }
 
 impl std::fmt::Debug for GuardRule {
@@ -158,7 +161,12 @@ impl std::fmt::Debug for GuardRule {
 impl GuardRule {
     /// Construct a new GuardRule with the provided configuration and state store.
     pub fn new(config: GuardConfig, store: Arc<dyn GuardStore>) -> Self {
-        Self { config, store }
+        let multimaps = MultimapEngine::new(&config.multimaps);
+        Self {
+            config,
+            store,
+            multimaps,
+        }
     }
 
     /// Borrow the underlying GuardStore.
@@ -230,7 +238,7 @@ impl Rule for GuardRule {
             }
         }
 
-        let mut hits = Vec::new();
+        let mut hits = self.multimaps.evaluate_sync(ctx);
         let now = current_unix_secs();
 
         // 3. Outbound reply-chain whitelisting
@@ -415,5 +423,75 @@ mod tests {
         let hits = rule.evaluate(&ctx).await.expect("eval");
         assert!(hits.iter().any(|h| h.name == "REPLY_WHITELIST"));
         assert!(!hits.iter().any(|h| h.name == "GUARD_GREYLIST_DEFER"));
+    }
+
+    #[tokio::test]
+    async fn dynamic_multimap_file_reload_cidr_domain_and_header_matching() {
+        use mxshield_core::config::{MultimapConfig, MultimapKind};
+
+        let unique = format!(
+            "mxshield_multimap_{}_{}.map",
+            std::process::id(),
+            current_unix_secs()
+        );
+        let map_path = std::env::temp_dir().join(unique);
+        std::fs::write(&map_path, "# bad domains\nspammer.example 7.5\n").expect("write map");
+
+        let configs = vec![
+            MultimapConfig {
+                name: "bad_domains".into(),
+                kind: MultimapKind::Domain,
+                header_name: None,
+                path: Some(map_path.to_string_lossy().into_owned()),
+                entries: Vec::new(),
+                symbol: "MM_BAD_DOMAIN".into(),
+                score: 5.0,
+                description: "Domain matched dynamic file map".into(),
+            },
+            MultimapConfig {
+                name: "bad_cidr".into(),
+                kind: MultimapKind::Ip,
+                header_name: None,
+                path: None,
+                entries: vec!["198.51.100.0/24".into()],
+                symbol: "MM_BAD_IP".into(),
+                score: 6.0,
+                description: "IP matched CIDR map".into(),
+            },
+            MultimapConfig {
+                name: "bad_mailer".into(),
+                kind: MultimapKind::Header,
+                header_name: Some("x-mailer".into()),
+                path: None,
+                entries: vec!["bulkmailer".into()],
+                symbol: "MM_BULK_MAILER".into(),
+                score: 3.0,
+                description: "Header matched multimap".into(),
+            },
+        ];
+
+        let rule = MultimapRule::new(&configs);
+        let raw = b"From: promo@sub.spammer.example\r\nX-Mailer: BulkMailer 9000\r\nSubject: Hi\r\n\r\nBody";
+        let mut ctx = ScanContext::from_raw(raw.to_vec()).expect("parse");
+        ctx.client_ip = Some(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 77)));
+
+        let hits = rule.evaluate(&ctx).await.expect("eval");
+        assert!(hits
+            .iter()
+            .any(|h| h.name == "MM_BAD_DOMAIN" && (h.score - 7.5).abs() < 0.01));
+        assert!(hits.iter().any(|h| h.name == "MM_BAD_IP"));
+        assert!(hits.iter().any(|h| h.name == "MM_BULK_MAILER"));
+
+        // Hot-reload file with a new domain (bump mtime by sleeping 10ms + rewriting)
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        std::fs::write(&map_path, "fresh-evil.example 9.0\n").expect("rewrite map");
+        let raw2 = b"From: a@fresh-evil.example\r\nSubject: Hi\r\n\r\nBody";
+        let ctx2 = ScanContext::from_raw(raw2.to_vec()).expect("parse");
+        let hits2 = rule.evaluate(&ctx2).await.expect("eval");
+        assert!(hits2
+            .iter()
+            .any(|h| h.name == "MM_BAD_DOMAIN" && (h.score - 9.0).abs() < 0.01));
+
+        let _ = std::fs::remove_file(&map_path);
     }
 }

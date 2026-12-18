@@ -26,6 +26,17 @@ const STOP_WORDS: &[&str] = &[
     "been", "will", "not", "but", "all", "can", "had", "her", "his", "one", "our", "out", "you",
 ];
 
+/// Outcome of an automatic Bayesian learning attempt after scoring a message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AutolearnDecision {
+    Disabled,
+    LearnedSpam,
+    LearnedHam,
+    SkippedThreshold,
+    SkippedBalance,
+}
+
 /// Outcome of a Robinson-Fisher Bayesian classification.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BayesVerdict {
@@ -163,6 +174,72 @@ impl BayesClassifier {
             .filter(|s| !s.trim().is_empty())
             .unwrap_or(GLOBAL_SCOPE);
         self.store.learn(sc, false, &tokens).await
+    }
+
+    /// Evaluate autolearn thresholds and class-balance ratio, learning the message as spam or ham when qualified.
+    pub async fn maybe_autolearn(
+        &self,
+        msg: &ParsedMessage,
+        score: f64,
+        scope: Option<&str>,
+    ) -> Result<AutolearnDecision, MxShieldError> {
+        if !self.config.autolearn_enabled {
+            return Ok(AutolearnDecision::Disabled);
+        }
+
+        let target_spam = if score >= self.config.autolearn_spam_threshold {
+            true
+        } else if score <= self.config.autolearn_ham_threshold {
+            false
+        } else {
+            return Ok(AutolearnDecision::SkippedThreshold);
+        };
+
+        let sc = scope
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(GLOBAL_SCOPE);
+        let totals = self.store.get_totals(sc).await?;
+        let total_docs = totals.spam_docs + totals.ham_docs;
+
+        // Balance guard prevents runaway single-class skew once past min_learns.
+        if total_docs >= self.config.min_learns * 2 {
+            let ratio = self.config.autolearn_balance_ratio.clamp(0.5, 1.0);
+            let target_count = if target_spam {
+                totals.spam_docs
+            } else {
+                totals.ham_docs
+            };
+            if (target_count as f64) / (total_docs as f64) > ratio {
+                return Ok(AutolearnDecision::SkippedBalance);
+            }
+        }
+
+        let tokens = tokenize(msg);
+        self.store.learn(sc, target_spam, &tokens).await?;
+        Ok(if target_spam {
+            AutolearnDecision::LearnedSpam
+        } else {
+            AutolearnDecision::LearnedHam
+        })
+    }
+
+    /// Run a token TTL and cardinality expiry sweep for the given scope.
+    pub async fn expire_stale_tokens(
+        &self,
+        scope: Option<&str>,
+        now_unix: u64,
+    ) -> Result<u64, MxShieldError> {
+        let sc = scope
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(GLOBAL_SCOPE);
+        self.store
+            .expire_tokens(
+                sc,
+                now_unix,
+                self.config.token_ttl_secs,
+                self.config.max_tokens_per_scope,
+            )
+            .await
     }
 
     /// Classify a message using Robinson-Fisher chi-square combination.
@@ -422,5 +499,88 @@ mod tests {
         );
         let miss = store.find_nearest(fp_other, 8).await.expect("search");
         assert!(miss.is_none(), "expected unrelated text not to match");
+    }
+
+    #[tokio::test]
+    async fn bayes_token_expiry_lru_eviction_and_autolearn_balance() {
+        let store = Arc::new(InMemoryBayesStore::default());
+        let cfg = BayesConfig {
+            min_learns: 2,
+            autolearn_enabled: true,
+            autolearn_spam_threshold: 10.0,
+            autolearn_ham_threshold: -1.0,
+            autolearn_balance_ratio: 0.75,
+            token_ttl_secs: 3600,
+            max_tokens_per_scope: 5,
+            ..BayesConfig::default()
+        };
+        let classifier = BayesClassifier::new(cfg, Arc::clone(&store) as Arc<dyn BayesStore>);
+
+        // Seed old tokens at t = 1000 and fresh tokens at t = 5000
+        store
+            .learn_at(
+                GLOBAL_SCOPE,
+                true,
+                &["old1".into(), "old2".into(), "old3".into()],
+                1000,
+            )
+            .await
+            .expect("learn old");
+        store
+            .learn_at(
+                GLOBAL_SCOPE,
+                false,
+                &[
+                    "new1".into(),
+                    "new2".into(),
+                    "new3".into(),
+                    "new4".into(),
+                    "new5".into(),
+                    "new6".into(),
+                ],
+                5000,
+            )
+            .await
+            .expect("learn new");
+
+        // At t = 5500 with ttl = 3600, cutoff is 1900 -> 3 old tokens expire + 1 excess evicted to cap at 5
+        let removed = classifier
+            .expire_stale_tokens(None, 5500)
+            .await
+            .expect("expire");
+        assert_eq!(removed, 4);
+        assert_eq!(store.token_count(GLOBAL_SCOPE), 5);
+
+        // Autolearn tests
+        let spam_msg = ParsedMessage::parse(
+            b"From: bad@spam.example\r\nSubject: Free lottery\r\n\r\nClaim million dollars now",
+        )
+        .expect("parse");
+        let ham_msg = ParsedMessage::parse(
+            b"From: alice@corp.example\r\nSubject: Meeting\r\n\r\nSee you at standup tomorrow",
+        )
+        .expect("parse");
+
+        assert_eq!(
+            classifier
+                .maybe_autolearn(&spam_msg, 14.0, None)
+                .await
+                .expect("autolearn spam"),
+            AutolearnDecision::LearnedSpam
+        );
+        assert_eq!(
+            classifier
+                .maybe_autolearn(&ham_msg, -2.0, None)
+                .await
+                .expect("autolearn ham"),
+            AutolearnDecision::LearnedHam
+        );
+        assert_eq!(
+            classifier
+                .maybe_autolearn(&ham_msg, 3.0, None)
+                .await
+                .expect("autolearn skip"),
+            AutolearnDecision::SkippedThreshold
+        );
     }
 }

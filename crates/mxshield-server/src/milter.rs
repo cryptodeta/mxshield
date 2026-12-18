@@ -1,13 +1,18 @@
-//! Real Sendmail/Postfix Milter (v6) binary wire protocol server.
+//! Real Sendmail/Postfix Milter (v6) binary wire protocol server over TCP and Unix sockets.
 //!
-//! Enables mxwire, Postfix, and Sendmail to stream SMTP envelope metadata, headers,
-//! and body chunks over TCP and receive ADDHEADER/CHGHEADER/ACCEPT/TEMPFAIL/REJECT actions.
+//! Enables mxwire, Postfix, and Sendmail to stream SMTP envelope metadata, macros, headers,
+//! and body chunks over TCP or Unix domain sockets and receive `ADDHEADER`, `CHGHEADER` /
+//! `DELHEADER`, `REPLBODY`, `QUARANTINE`, `ACCEPT`, `TEMPFAIL`, and `REJECT` actions
+//! across pooled multi-message connections.
 
+use std::collections::HashMap;
 use std::net::IpAddr;
 use std::time::Duration;
 
-use mxshield_core::{Action, MxShieldError, ScanContext};
+use mxshield_core::{Action, HeaderChange, MxShieldError, ScanContext};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+#[cfg(unix)]
+use tokio::net::UnixListener;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 
@@ -15,13 +20,17 @@ use crate::AppState;
 
 /// Maximum Milter packet payload size (16 MiB).
 pub const MAX_MILTER_PACKET: usize = 16 * 1024 * 1024;
-const MILTER_IO_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Milter v6 protocol version.
 pub const MILTER_VERSION: u32 = 6;
-/// SMFIF_ADDHDRS (0x01) | SMFIF_CHGHDRS (0x10).
+/// Filter may add headers (`SMFIF_ADDHDRS`).
 pub const SMFIF_ADDHDRS: u32 = 0x0000_0001;
+/// Filter may replace body (`SMFIF_CHGBODY`).
+pub const SMFIF_CHGBODY: u32 = 0x0000_0002;
+/// Filter may change/delete headers (`SMFIF_CHGHDRS`).
 pub const SMFIF_CHGHDRS: u32 = 0x0000_0010;
+/// Filter may quarantine messages (`SMFIF_QUARANTINE`).
+pub const SMFIF_QUARANTINE: u32 = 0x0000_0020;
 
 /// Inbound Milter command codes (MTA -> filter).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -70,8 +79,11 @@ pub enum MilterReply {
     Accept = b'a',
     Reject = b'r',
     TempFail = b't',
+    Discard = b'd',
     AddHeader = b'h',
     ChangeHeader = b'm',
+    ReplaceBody = b'b',
+    Quarantine = b'q',
     OptNeg = b'O',
 }
 
@@ -98,7 +110,7 @@ impl MilterPacket {
         out
     }
 
-    /// Read one Milter packet from an async reader. Returns Ok(None) on clean EOF.
+    /// Read one Milter packet from an async reader. Returns `Ok(None)` on clean EOF.
     pub async fn read_from<R: AsyncRead + Unpin>(
         reader: &mut R,
     ) -> Result<Option<Self>, MxShieldError> {
@@ -133,7 +145,7 @@ impl MilterPacket {
     }
 }
 
-/// Encode an SMFIR_ADDHEADER payload (name\0value\0).
+/// Encode an `SMFIR_ADDHEADER` payload (`name\0value\0`).
 pub fn encode_add_header(name: &str, value: &str) -> MilterPacket {
     let mut data = Vec::with_capacity(name.len() + value.len() + 2);
     data.extend_from_slice(name.as_bytes());
@@ -143,7 +155,8 @@ pub fn encode_add_header(name: &str, value: &str) -> MilterPacket {
     MilterPacket::new(MilterReply::AddHeader as u8, data)
 }
 
-/// Encode an SMFIR_CHGHEADER payload (index: u32 BE + name\0value\0).
+/// Encode an `SMFIR_CHGHEADER` payload (`index: u32 BE + name\0value\0`).
+/// An empty `value` deletes header instance `index` per Sendmail Milter specification.
 pub fn encode_chg_header(index: u32, name: &str, value: &str) -> MilterPacket {
     let mut data = Vec::with_capacity(4 + name.len() + value.len() + 2);
     data.extend_from_slice(&index.to_be_bytes());
@@ -154,10 +167,50 @@ pub fn encode_chg_header(index: u32, name: &str, value: &str) -> MilterPacket {
     MilterPacket::new(MilterReply::ChangeHeader as u8, data)
 }
 
+/// Encode a header deletion via `SMFIR_CHGHEADER` with an empty value.
+pub fn encode_del_header(index: u32, name: &str) -> MilterPacket {
+    encode_chg_header(index, name, "")
+}
+
+/// Encode an `SMFIR_QUARANTINE` payload (`reason\0`).
+pub fn encode_quarantine(reason: &str) -> MilterPacket {
+    let mut data = Vec::with_capacity(reason.len() + 1);
+    data.extend_from_slice(reason.as_bytes());
+    data.push(0);
+    MilterPacket::new(MilterReply::Quarantine as u8, data)
+}
+
+/// Encode an `SMFIR_REPLBODY` payload chunk.
+pub fn encode_repl_body(chunk: &[u8]) -> MilterPacket {
+    MilterPacket::new(MilterReply::ReplaceBody as u8, chunk.to_vec())
+}
+
+/// Parse an `SMFIC_MACRO` payload (`stage_byte + key\0val\0...`) into `(stage, pairs)`.
+pub fn parse_macros(data: &[u8]) -> Option<(u8, Vec<(String, String)>)> {
+    let &stage = data.first()?;
+    let rest = &data[1..];
+    let mut parts = rest.split(|&b| b == 0);
+    let mut pairs = Vec::new();
+    while let Some(k_bytes) = parts.next() {
+        if k_bytes.is_empty() {
+            break;
+        }
+        let Some(v_bytes) = parts.next() else {
+            break;
+        };
+        let key = String::from_utf8_lossy(k_bytes).into_owned();
+        let val = String::from_utf8_lossy(v_bytes).into_owned();
+        pairs.push((key, val));
+    }
+    Some((stage, pairs))
+}
+
 #[derive(Debug, Default)]
 struct MilterSessionState {
     client_ip: Option<IpAddr>,
     helo: Option<String>,
+    connect_macros: HashMap<String, String>,
+    message_macros: HashMap<String, String>,
     mail_from: Option<String>,
     rcpt_to: Vec<String>,
     headers: Vec<(String, String)>,
@@ -166,10 +219,18 @@ struct MilterSessionState {
 
 impl MilterSessionState {
     fn reset_message(&mut self) {
+        self.message_macros.clear();
         self.mail_from = None;
         self.rcpt_to.clear();
         self.headers.clear();
         self.body.clear();
+    }
+
+    fn macro_value(&self, key: &str) -> Option<&str> {
+        self.message_macros
+            .get(key)
+            .or_else(|| self.connect_macros.get(key))
+            .map(String::as_str)
     }
 
     fn assemble_raw_message(&self) -> Vec<u8> {
@@ -227,7 +288,7 @@ pub async fn serve_milter(
         tokio::select! {
             _ = shutdown.changed() => {
                 if *shutdown.borrow() {
-                    tracing::info!("milter server shutting down cleanly");
+                    tracing::info!("milter TCP server shutting down cleanly");
                     break;
                 }
             }
@@ -238,7 +299,7 @@ pub async fn serve_milter(
                 tokio::spawn(async move {
                     use tracing::Instrument as _;
                     let span = tracing::info_span!("milter_session", peer = %peer);
-                    if let Err(err) = handle_milter_connection(stream, st).instrument(span).await {
+                    if let Err(err) = handle_milter_stream(stream, st).instrument(span).await {
                         tracing::debug!(peer = %peer, error = %err, "milter connection closed with error");
                     }
                 });
@@ -248,27 +309,67 @@ pub async fn serve_milter(
     Ok(())
 }
 
-/// Handle a single Milter TCP connection until SMFIC_QUIT or EOF.
+/// Serve Milter Unix domain socket connections until the shutdown signal becomes true.
+#[cfg(unix)]
+pub async fn serve_milter_unix(
+    listener: UnixListener,
+    state: AppState,
+    mut shutdown: watch::Receiver<bool>,
+) -> Result<(), MxShieldError> {
+    loop {
+        tokio::select! {
+            _ = shutdown.changed() => {
+                if *shutdown.borrow() {
+                    tracing::info!("milter Unix server shutting down cleanly");
+                    break;
+                }
+            }
+            accepted = listener.accept() => {
+                let (stream, _) = accepted?;
+                let st = state.clone();
+                st.stats.inc_milter_session();
+                tokio::spawn(async move {
+                    use tracing::Instrument as _;
+                    let span = tracing::info_span!("milter_unix_session");
+                    if let Err(err) = handle_milter_stream(stream, st).instrument(span).await {
+                        tracing::debug!(error = %err, "milter unix connection closed with error");
+                    }
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Handle a single Milter TCP connection until `SMFIC_QUIT` or EOF.
 pub async fn handle_milter_connection(
-    mut stream: TcpStream,
+    stream: TcpStream,
+    state: AppState,
+) -> Result<(), MxShieldError> {
+    handle_milter_stream(stream, state).await
+}
+
+/// Handle a single Milter connection over any async byte stream (TCP or Unix domain socket),
+/// supporting multiple pooled messages per connection.
+pub async fn handle_milter_stream<S: AsyncRead + AsyncWrite + Unpin>(
+    mut stream: S,
     state: AppState,
 ) -> Result<(), MxShieldError> {
     let mut sess = MilterSessionState::default();
     let max_bytes = state.config.server.max_message_bytes;
+    let io_timeout = Duration::from_secs(state.config.server.milter_io_timeout_secs.max(1));
 
     loop {
-        let pkt =
-            match tokio::time::timeout(MILTER_IO_TIMEOUT, MilterPacket::read_from(&mut stream))
-                .await
-            {
-                Ok(Ok(Some(p))) => p,
-                Ok(Ok(None)) => break,
-                Ok(Err(err)) => return Err(err),
-                Err(_) => {
-                    tracing::debug!("milter session read timed out");
-                    break;
-                }
-            };
+        let pkt = match tokio::time::timeout(io_timeout, MilterPacket::read_from(&mut stream)).await
+        {
+            Ok(Ok(Some(p))) => p,
+            Ok(Ok(None)) => break,
+            Ok(Err(err)) => return Err(err),
+            Err(_) => {
+                tracing::debug!("milter session read timed out");
+                break;
+            }
+        };
 
         let Some(cmd) = MilterCommand::from_byte(pkt.cmd) else {
             MilterPacket::new(MilterReply::Continue as u8, Vec::new())
@@ -279,9 +380,10 @@ pub async fn handle_milter_connection(
 
         match cmd {
             MilterCommand::OptNeg => {
+                let actions = SMFIF_ADDHDRS | SMFIF_CHGBODY | SMFIF_CHGHDRS | SMFIF_QUARANTINE;
                 let mut payload = Vec::with_capacity(12);
                 payload.extend_from_slice(&MILTER_VERSION.to_be_bytes());
-                payload.extend_from_slice(&(SMFIF_ADDHDRS | SMFIF_CHGHDRS).to_be_bytes());
+                payload.extend_from_slice(&actions.to_be_bytes());
                 payload.extend_from_slice(&0u32.to_be_bytes());
                 MilterPacket::new(MilterReply::OptNeg as u8, payload)
                     .write_to(&mut stream)
@@ -315,6 +417,16 @@ pub async fn handle_milter_connection(
             }
             MilterCommand::Macro => {
                 // SMFIC_MACRO has no reply per Sendmail Milter specification.
+                if let Some((stage, pairs)) = parse_macros(&pkt.data) {
+                    let target = if stage == b'C' || stage == b'H' {
+                        &mut sess.connect_macros
+                    } else {
+                        &mut sess.message_macros
+                    };
+                    for (k, v) in pairs {
+                        target.insert(k, v);
+                    }
+                }
             }
             MilterCommand::Header => {
                 if let Some(nul) = pkt.data.iter().position(|&b| b == 0) {
@@ -348,24 +460,60 @@ pub async fn handle_milter_connection(
                 ctx.envelope_to.clone_from(&sess.rcpt_to);
                 ctx.hostname.clone_from(&state.config.server.hostname);
 
+                if let Some(auth_user) = sess
+                    .macro_value("{auth_authen}")
+                    .or_else(|| sess.macro_value("auth_authen"))
+                {
+                    if !auth_user.trim().is_empty() {
+                        ctx.authenticated = true;
+                        ctx.user = Some(auth_user.to_string());
+                    }
+                }
+
                 let verdict = state.engine.scan(&ctx).await?;
                 state.stats.record_action(verdict.action);
+                let _ = state
+                    .bayes
+                    .maybe_autolearn(&ctx.message, verdict.score, ctx.user.as_deref())
+                    .await;
 
                 // Emit ADDHEADER packets for all mxshield verdict headers.
                 for (name, val) in &verdict.headers {
                     encode_add_header(name, val).write_to(&mut stream).await?;
                 }
 
+                // Emit any explicit header mutations (ADDHEADER / CHGHEADER / DELHEADER).
+                for chg in &verdict.header_changes {
+                    let pkt = match chg {
+                        HeaderChange::Add { name, value } => encode_add_header(name, value),
+                        HeaderChange::Change { index, name, value } => {
+                            encode_chg_header(*index, name, value)
+                        }
+                        HeaderChange::Delete { index, name } => encode_del_header(*index, name),
+                    };
+                    pkt.write_to(&mut stream).await?;
+                }
+
+                // Emit QUARANTINE instruction before ACCEPT when action == Quarantine.
+                if verdict.action == Action::Quarantine {
+                    let reason = verdict
+                        .quarantine_reason
+                        .as_deref()
+                        .unwrap_or("Quarantined by mxshield");
+                    encode_quarantine(reason).write_to(&mut stream).await?;
+                }
+
                 // Final disposition packet.
                 let final_reply = match verdict.action {
                     Action::Reject => MilterReply::Reject,
                     Action::SoftReject | Action::Greylist => MilterReply::TempFail,
-                    Action::Accept | Action::AddHeader => MilterReply::Accept,
+                    Action::Accept | Action::AddHeader | Action::Quarantine => MilterReply::Accept,
                 };
                 MilterPacket::new(final_reply as u8, Vec::new())
                     .write_to(&mut stream)
                     .await?;
 
+                // Reset message state so the MTA can pool this connection for the next message.
                 sess.reset_message();
             }
             MilterCommand::Abort => {

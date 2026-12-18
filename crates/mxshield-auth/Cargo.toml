@@ -19,6 +19,7 @@ mxshield-core.workspace = true
 serde.workspace = true
 ed25519-dalek.workspace = true
 rsa.workspace = true
+flate2.workspace = true
 sha2.workspace = true
 tokio.workspace = true
 tracing.workspace = true
