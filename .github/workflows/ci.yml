@@ -11,7 +11,7 @@ env:
 
 jobs:
   check:
-    name: Format, Clippy & Test
+    name: Format, Clippy, Test & Gate
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -23,8 +23,40 @@ jobs:
         run: cargo fmt --all -- --check
       - name: Run Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
-      - name: Run Tests
+      - name: Run workspace unit & corpus tests
         run: cargo test --workspace
+      - name: Run Mailox porting gate
+        run: python3 tools/check.py --all
+
+  valkey-integration:
+    name: Live Valkey Bayes Integration
+    runs-on: ubuntu-latest
+    services:
+      valkey:
+        image: valkey/valkey:8
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "valkey-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Run live Valkey integration tests
+        env:
+          VALKEY_URL: redis://127.0.0.1:6379/0
+        run: cargo test --workspace -- --ignored
+
+  docker:
+    name: Docker Build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build production container image
+        run: docker build -t mxshield:ci .
 
   security:
     name: Security Audit & Dependency Policy

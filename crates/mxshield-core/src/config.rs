@@ -210,7 +210,7 @@ impl Default for InspectConfig {
             enabled: true,
             max_archive_entries: 500,
             max_compression_ratio: 100.0,
-            max_uncompressed_bytes: 50 * 1024 * 1024,
+            max_uncompressed_bytes: 25 * 1024 * 1024,
             max_archive_depth: 3,
             reject_encrypted_archives: true,
             check_phishing_urls: true,

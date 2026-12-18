@@ -9,7 +9,7 @@ pub mod scoring;
 pub use config::MxShieldConfig;
 pub use error::MxShieldError;
 pub use mime::{Attachment, Header, ParsedMessage};
-pub use rules::HeaderSanityRule;
+pub use rules::{HeaderSanityRule, RuleCategory, RuleDescriptor, RuleRegistry};
 pub use scoring::{
     evaluate_symbol_expression, Action, ForceActionRule, HeaderChange, Rule, ScanContext,
     ScanVerdict, ScoringEngine, SymbolHit,

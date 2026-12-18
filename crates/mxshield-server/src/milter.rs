@@ -470,8 +470,13 @@ pub async fn handle_milter_stream<S: AsyncRead + AsyncWrite + Unpin>(
                     }
                 }
 
+                let started = std::time::Instant::now();
                 let verdict = state.engine.scan(&ctx).await?;
-                state.stats.record_action(verdict.action);
+                state.stats.record_verdict(
+                    &verdict,
+                    started.elapsed(),
+                    state.config.clamav.enabled,
+                );
                 let _ = state
                     .bayes
                     .maybe_autolearn(&ctx.message, verdict.score, ctx.user.as_deref())

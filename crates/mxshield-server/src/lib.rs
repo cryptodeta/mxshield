@@ -6,7 +6,8 @@ pub mod milter;
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant};
 
 use axum::body::Bytes;
 use axum::extract::State;
@@ -21,7 +22,7 @@ use mxshield_bayes::{
 };
 use mxshield_core::config::{MxShieldConfig, ThresholdsConfig};
 use mxshield_core::{
-    Action, HeaderSanityRule, MxShieldError, ParsedMessage, ScanContext, ScanVerdict, ScoringEngine,
+    Action, MxShieldError, ParsedMessage, RuleRegistry, ScanContext, ScanVerdict, ScoringEngine,
 };
 use mxshield_guard::{
     register_outbound_message_id, GuardRule, GuardStore, InMemoryGuardStore, RedisGuardStore,
@@ -41,10 +42,16 @@ pub struct ScanStats {
     pub soft_reject_total: AtomicU64,
     pub quarantine_total: AtomicU64,
     pub reject_total: AtomicU64,
+    pub scan_duration_micros_total: AtomicU64,
+    pub bayes_spam_classifications: AtomicU64,
+    pub bayes_ham_classifications: AtomicU64,
+    pub clamav_scans_total: AtomicU64,
+    pub clamav_errors_total: AtomicU64,
     pub learn_spam_total: AtomicU64,
     pub learn_ham_total: AtomicU64,
     pub fuzzy_adds_total: AtomicU64,
     pub milter_sessions_total: AtomicU64,
+    pub symbol_hits: RwLock<HashMap<String, u64>>,
 }
 
 impl ScanStats {
@@ -61,6 +68,31 @@ impl ScanStats {
         };
     }
 
+    /// Record a completed scan verdict, latency, symbol hits, Bayes classifications, and ClamAV stats.
+    pub fn record_verdict(&self, verdict: &ScanVerdict, elapsed: Duration, clamav_enabled: bool) {
+        self.record_action(verdict.action);
+        let micros = u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX);
+        self.scan_duration_micros_total
+            .fetch_add(micros, Ordering::Relaxed);
+        if clamav_enabled {
+            self.clamav_scans_total.fetch_add(1, Ordering::Relaxed);
+        }
+        if let Ok(mut guard) = self.symbol_hits.write() {
+            for sym in &verdict.symbols {
+                *guard.entry(sym.name.clone()).or_insert(0) += 1;
+                if sym.name == "BAYES_SPAM" {
+                    self.bayes_spam_classifications
+                        .fetch_add(1, Ordering::Relaxed);
+                } else if sym.name == "BAYES_HAM" {
+                    self.bayes_ham_classifications
+                        .fetch_add(1, Ordering::Relaxed);
+                } else if sym.name == "CLAMAV_SCAN_FAILED" {
+                    self.clamav_errors_total.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+    }
+
     /// Increment Milter TCP session counter.
     pub fn inc_milter_session(&self) {
         self.milter_sessions_total.fetch_add(1, Ordering::Relaxed);
@@ -68,18 +100,37 @@ impl ScanStats {
 
     /// Snapshot metrics into a serializable JSON struct.
     pub fn snapshot(&self) -> StatsResponse {
+        let scans = self.scans_total.load(Ordering::Relaxed);
+        let total_micros = self.scan_duration_micros_total.load(Ordering::Relaxed);
+        let avg_scan_latency_ms = if scans > 0 {
+            (total_micros as f64 / scans as f64) / 1000.0
+        } else {
+            0.0
+        };
+        let symbol_hits = self
+            .symbol_hits
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default();
         StatsResponse {
-            scans_total: self.scans_total.load(Ordering::Relaxed),
+            scans_total: scans,
             accept_total: self.accept_total.load(Ordering::Relaxed),
             add_header_total: self.add_header_total.load(Ordering::Relaxed),
             greylist_total: self.greylist_total.load(Ordering::Relaxed),
             soft_reject_total: self.soft_reject_total.load(Ordering::Relaxed),
             quarantine_total: self.quarantine_total.load(Ordering::Relaxed),
             reject_total: self.reject_total.load(Ordering::Relaxed),
+            avg_scan_latency_ms,
+            scan_duration_micros_total: total_micros,
+            bayes_spam_classifications: self.bayes_spam_classifications.load(Ordering::Relaxed),
+            bayes_ham_classifications: self.bayes_ham_classifications.load(Ordering::Relaxed),
+            clamav_scans_total: self.clamav_scans_total.load(Ordering::Relaxed),
+            clamav_errors_total: self.clamav_errors_total.load(Ordering::Relaxed),
             learn_spam_total: self.learn_spam_total.load(Ordering::Relaxed),
             learn_ham_total: self.learn_ham_total.load(Ordering::Relaxed),
             fuzzy_adds_total: self.fuzzy_adds_total.load(Ordering::Relaxed),
             milter_sessions_total: self.milter_sessions_total.load(Ordering::Relaxed),
+            symbol_hits,
         }
     }
 }
@@ -135,7 +186,7 @@ pub fn build_app_state(
 
     let mut engine = ScoringEngine::new(config.thresholds.clone(), config.weights.clone())
         .with_force_actions(config.force_actions.clone());
-    engine.add_rule(Arc::new(HeaderSanityRule));
+    engine.add_rule(Arc::new(RuleRegistry::with_builtin_rules()));
     engine.add_rule(Arc::new(GuardRule::new(
         config.guard.clone(),
         Arc::clone(&guard_store),
@@ -172,6 +223,7 @@ pub fn build_app_state(
 pub fn build_router(state: AppState) -> Router {
     Router::new()
         .route("/healthz", get(handle_health))
+        .route("/v1/health", get(handle_health))
         .route("/checkv2", post(handle_checkv2))
         .route("/v1/scan", post(handle_v1_scan))
         .route("/v1/learn/spam", post(handle_learn_spam))
@@ -364,12 +416,15 @@ async fn handle_checkv2(
 ) -> Result<Json<RspamdCheckResponse>, (StatusCode, String)> {
     let ctx = build_scan_context(&state, &headers, &body)?;
     let msg_id = ctx.message.message_id.clone();
+    let started = Instant::now();
     let verdict = state
         .engine
         .scan(&ctx)
         .await
         .map_err(|err| (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))?;
-    state.stats.record_action(verdict.action);
+    state
+        .stats
+        .record_verdict(&verdict, started.elapsed(), state.config.clamav.enabled);
     let _ = state
         .bayes
         .maybe_autolearn(&ctx.message, verdict.score, ctx.user.as_deref())
@@ -417,12 +472,15 @@ async fn handle_v1_scan(
     body: Bytes,
 ) -> Result<Json<ScanVerdict>, (StatusCode, String)> {
     let ctx = build_scan_context(&state, &headers, &body)?;
+    let started = Instant::now();
     let verdict = state
         .engine
         .scan(&ctx)
         .await
         .map_err(|err| (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))?;
-    state.stats.record_action(verdict.action);
+    state
+        .stats
+        .record_verdict(&verdict, started.elapsed(), state.config.clamav.enabled);
     let _ = state
         .bayes
         .maybe_autolearn(&ctx.message, verdict.score, ctx.user.as_deref())
@@ -567,10 +625,17 @@ pub struct StatsResponse {
     pub soft_reject_total: u64,
     pub quarantine_total: u64,
     pub reject_total: u64,
+    pub avg_scan_latency_ms: f64,
+    pub scan_duration_micros_total: u64,
+    pub bayes_spam_classifications: u64,
+    pub bayes_ham_classifications: u64,
+    pub clamav_scans_total: u64,
+    pub clamav_errors_total: u64,
     pub learn_spam_total: u64,
     pub learn_ham_total: u64,
     pub fuzzy_adds_total: u64,
     pub milter_sessions_total: u64,
+    pub symbol_hits: HashMap<String, u64>,
 }
 
 async fn handle_stats(State(state): State<AppState>) -> Json<StatsResponse> {
@@ -578,21 +643,144 @@ async fn handle_stats(State(state): State<AppState>) -> Json<StatsResponse> {
 }
 
 async fn handle_metrics(State(state): State<AppState>) -> impl IntoResponse {
+    use std::fmt::Write as _;
+
     let s = state.stats.snapshot();
-    let body = format!(
-        "# HELP mxshield_scans_total Total messages scanned.\n         # TYPE mxshield_scans_total counter\n         mxshield_scans_total {}\n         # HELP mxshield_actions_total Messages by verdict action.\n         # TYPE mxshield_actions_total counter\n         mxshield_actions_total{{action=\"accept\"}} {}\n         mxshield_actions_total{{action=\"add_header\"}} {}\n         mxshield_actions_total{{action=\"greylist\"}} {}\n         mxshield_actions_total{{action=\"soft_reject\"}} {}\n         mxshield_actions_total{{action=\"quarantine\"}} {}\n         mxshield_actions_total{{action=\"reject\"}} {}\n         # HELP mxshield_bayes_learns_total Messages trained in Bayes.\n         # TYPE mxshield_bayes_learns_total counter\n         mxshield_bayes_learns_total{{class=\"spam\"}} {}\n         mxshield_bayes_learns_total{{class=\"ham\"}} {}\n         # HELP mxshield_fuzzy_adds_total Fuzzy hashes recorded.\n         # TYPE mxshield_fuzzy_adds_total counter\n         mxshield_fuzzy_adds_total {}\n         # HELP mxshield_milter_sessions_total Total Milter TCP sessions accepted.\n         # TYPE mxshield_milter_sessions_total counter\n         mxshield_milter_sessions_total {}\n",
-        s.scans_total,
-        s.accept_total,
-        s.add_header_total,
-        s.greylist_total,
-        s.soft_reject_total,
-        s.quarantine_total,
-        s.reject_total,
-        s.learn_spam_total,
-        s.learn_ham_total,
-        s.fuzzy_adds_total,
-        s.milter_sessions_total,
+    let duration_secs = s.scan_duration_micros_total as f64 / 1_000_000.0;
+    let mut body = String::with_capacity(1024);
+    let _ = writeln!(body, "# HELP mxshield_scans_total Total messages scanned.");
+    let _ = writeln!(body, "# TYPE mxshield_scans_total counter");
+    let _ = writeln!(body, "mxshield_scans_total {}", s.scans_total);
+    let _ = writeln!(
+        body,
+        "# HELP mxshield_actions_total Messages by verdict action."
     );
+    let _ = writeln!(body, "# TYPE mxshield_actions_total counter");
+    let _ = writeln!(
+        body,
+        "mxshield_actions_total{{action=\"accept\"}} {}",
+        s.accept_total
+    );
+    let _ = writeln!(
+        body,
+        "mxshield_actions_total{{action=\"add_header\"}} {}",
+        s.add_header_total
+    );
+    let _ = writeln!(
+        body,
+        "mxshield_actions_total{{action=\"greylist\"}} {}",
+        s.greylist_total
+    );
+    let _ = writeln!(
+        body,
+        "mxshield_actions_total{{action=\"soft_reject\"}} {}",
+        s.soft_reject_total
+    );
+    let _ = writeln!(
+        body,
+        "mxshield_actions_total{{action=\"quarantine\"}} {}",
+        s.quarantine_total
+    );
+    let _ = writeln!(
+        body,
+        "mxshield_actions_total{{action=\"reject\"}} {}",
+        s.reject_total
+    );
+    let _ = writeln!(
+        body,
+        "# HELP mxshield_scan_latency_avg_ms Average scan latency in milliseconds."
+    );
+    let _ = writeln!(body, "# TYPE mxshield_scan_latency_avg_ms gauge");
+    let _ = writeln!(
+        body,
+        "mxshield_scan_latency_avg_ms {:.4}",
+        s.avg_scan_latency_ms
+    );
+    let _ = writeln!(
+        body,
+        "# HELP mxshield_scan_duration_seconds_sum Cumulative message scan duration in seconds."
+    );
+    let _ = writeln!(body, "# TYPE mxshield_scan_duration_seconds_sum counter");
+    let _ = writeln!(
+        body,
+        "mxshield_scan_duration_seconds_sum {duration_secs:.6}"
+    );
+    let _ = writeln!(
+        body,
+        "# HELP mxshield_bayes_classifications_total Messages classified by Bayes."
+    );
+    let _ = writeln!(body, "# TYPE mxshield_bayes_classifications_total counter");
+    let _ = writeln!(
+        body,
+        "mxshield_bayes_classifications_total{{class=\"spam\"}} {}",
+        s.bayes_spam_classifications
+    );
+    let _ = writeln!(
+        body,
+        "mxshield_bayes_classifications_total{{class=\"ham\"}} {}",
+        s.bayes_ham_classifications
+    );
+    let _ = writeln!(
+        body,
+        "# HELP mxshield_bayes_learns_total Messages trained in Bayes."
+    );
+    let _ = writeln!(body, "# TYPE mxshield_bayes_learns_total counter");
+    let _ = writeln!(
+        body,
+        "mxshield_bayes_learns_total{{class=\"spam\"}} {}",
+        s.learn_spam_total
+    );
+    let _ = writeln!(
+        body,
+        "mxshield_bayes_learns_total{{class=\"ham\"}} {}",
+        s.learn_ham_total
+    );
+    let _ = writeln!(
+        body,
+        "# HELP mxshield_clamav_scans_total Total ClamAV scans attempted."
+    );
+    let _ = writeln!(body, "# TYPE mxshield_clamav_scans_total counter");
+    let _ = writeln!(body, "mxshield_clamav_scans_total {}", s.clamav_scans_total);
+    let _ = writeln!(
+        body,
+        "# HELP mxshield_clamav_errors_total Total ClamAV scan errors."
+    );
+    let _ = writeln!(body, "# TYPE mxshield_clamav_errors_total counter");
+    let _ = writeln!(
+        body,
+        "mxshield_clamav_errors_total {}",
+        s.clamav_errors_total
+    );
+    let _ = writeln!(
+        body,
+        "# HELP mxshield_fuzzy_adds_total Fuzzy hashes recorded."
+    );
+    let _ = writeln!(body, "# TYPE mxshield_fuzzy_adds_total counter");
+    let _ = writeln!(body, "mxshield_fuzzy_adds_total {}", s.fuzzy_adds_total);
+    let _ = writeln!(
+        body,
+        "# HELP mxshield_milter_sessions_total Total Milter TCP sessions accepted."
+    );
+    let _ = writeln!(body, "# TYPE mxshield_milter_sessions_total counter");
+    let _ = writeln!(
+        body,
+        "mxshield_milter_sessions_total {}",
+        s.milter_sessions_total
+    );
+    let _ = writeln!(
+        body,
+        "# HELP mxshield_symbol_hits_total Total hits per heuristic/engine symbol."
+    );
+    let _ = writeln!(body, "# TYPE mxshield_symbol_hits_total counter");
+    let mut symbols_sorted: Vec<(&String, &u64)> = s.symbol_hits.iter().collect();
+    symbols_sorted.sort_by(|a, b| a.0.cmp(b.0));
+    for (sym, count) in symbols_sorted {
+        let escaped = sym.replace('\\', "\\\\").replace('"', "\\\"");
+        let _ = writeln!(
+            body,
+            "mxshield_symbol_hits_total{{symbol=\"{escaped}\"}} {count}"
+        );
+    }
     (
         [(
             header::CONTENT_TYPE,
@@ -649,14 +837,16 @@ mod tests {
             let _ = axum::serve(listener, router).await;
         });
 
-        // 1. /healthz
-        let resp = http_raw_request(
-            addr,
-            &format!("GET /healthz HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"),
-        )
-        .await;
-        assert!(resp.starts_with("HTTP/1.1 200 OK"));
-        assert!(resp.contains("\"status\":\"ok\""));
+        // 1. /healthz and /v1/health
+        for path in ["/healthz", "/v1/health"] {
+            let resp = http_raw_request(
+                addr,
+                &format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"),
+            )
+            .await;
+            assert!(resp.starts_with("HTTP/1.1 200 OK"), "{path} failed");
+            assert!(resp.contains("\"status\":\"ok\""));
+        }
 
         // 2. /v1/learn/spam & /v1/learn/ham
         let spam_msg = "From: win@bad.biz\r\nTo: u@me.org\r\nSubject: Free Crypto Jackpot\r\nDate: Fri, 18 Dec 2026 10:00:00 +0000\r\nMessage-ID: <s1@bad.biz>\r\n\r\nClaim your free bitcoin jackpot prize now!\r\n";
@@ -702,7 +892,12 @@ mod tests {
         )
         .await;
         assert!(metrics.contains("mxshield_scans_total 2"));
+        assert!(metrics.contains("mxshield_scan_latency_avg_ms"));
+        assert!(metrics.contains("mxshield_bayes_classifications_total{class=\"spam\"}"));
         assert!(metrics.contains("mxshield_bayes_learns_total{class=\"spam\"} 1"));
+        assert!(metrics.contains("mxshield_clamav_scans_total 0"));
+        assert!(metrics.contains("mxshield_clamav_errors_total 0"));
+        assert!(metrics.contains("mxshield_symbol_hits_total{symbol="));
 
         let syms = http_raw_request(
             addr,

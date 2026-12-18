@@ -2,10 +2,10 @@
 
 **Headline Progress: `100.0%`** (`119.0` / `119` weighted capability points)
 
-- **Verified Tests:** `27` passed, `0` failed (`cargo test --workspace`)
+- **Verified Tests:** `33` passed, `0` failed (`cargo test --workspace`)
 - **Features:** `17` active (`17` done, `0` via_crate, `0` partial, `0` todo) · `0` excluded (`na`)
 - **Credit Rules:** `done` = 100%, `via_crate` = 100%, `partial` = 40%, `todo` = 0%, `na` = excluded
-- **Last Updated:** 2026-12-18 21:36 UTC+6
+- **Last Updated:** 2026-12-18 22:55 UTC+6
 
 ## Subsystem Breakdown
 

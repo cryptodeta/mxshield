@@ -1,0 +1,8 @@
+target/
+.git/
+.github/
+docs/
+tools/__pycache__/
+*.md
+!README.md
+.DS_Store

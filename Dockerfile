@@ -1,0 +1,38 @@
+# syntax=docker/dockerfile:1
+
+FROM rust:1-slim-bookworm AS builder
+WORKDIR /build
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    pkg-config \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY Cargo.toml Cargo.lock* ./
+COPY crates ./crates
+
+RUN cargo build --release --bin mxshield
+
+FROM debian:bookworm-slim AS runtime
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    curl \
+    && rm -rf /var/lib/apt/lists/* \
+    && groupadd --system mxshield \
+    && useradd --system --gid mxshield --home-dir /var/lib/mxshield --create-home --shell /usr/sbin/nologin mxshield
+
+COPY --from=builder /build/target/release/mxshield /usr/local/bin/mxshield
+COPY mxshield.example.toml /etc/mxshield/mxshield.toml
+
+RUN chown -R mxshield:mxshield /etc/mxshield /var/lib/mxshield
+
+USER mxshield
+WORKDIR /var/lib/mxshield
+
+EXPOSE 11333 11332 11334
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+    CMD curl -fsS http://127.0.0.1:11333/v1/health || exit 1
+
+ENTRYPOINT ["/usr/local/bin/mxshield"]
+CMD ["serve", "--bind", "0.0.0.0:11333", "--milter-bind", "0.0.0.0:11332"]
