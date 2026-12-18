@@ -4,3 +4,5 @@ Cargo.lock
 *.swp
 .DS_Store
 .env
+reference/
+tools/__pycache__/
