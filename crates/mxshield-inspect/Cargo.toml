@@ -17,4 +17,5 @@ mxshield-core.workspace = true
 serde.workspace = true
 tokio.workspace = true
 tracing.workspace = true
+flate2.workspace = true
 zip.workspace = true

@@ -1,293 +1,37 @@
-//! Email authentication (SPF, DKIM, DMARC, ARC) and DNSBL/RBL/SURBL reputation checks.
+//! Email authentication (SPF RFC 7208, DKIM RFC 6376, DMARC RFC 7489, ARC RFC 8617)
+//! and parallel DNSBL/RBL/URIBL reputation checks for mxshield.
 
+pub mod arc;
+pub mod dkim;
+pub mod dmarc;
 pub mod dns;
+pub mod dnsbl;
+pub mod spf;
 
-use std::collections::HashMap;
-use std::net::{IpAddr, Ipv4Addr};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 use async_trait::async_trait;
-use base64::Engine as _;
 use mxshield_core::config::AuthConfig;
 use mxshield_core::{MxShieldError, Rule, ScanContext, SymbolHit};
-use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
-pub use dns::{DnsResolver, HickoryDnsResolver, MockDnsResolver};
+pub use arc::{sign_arc_set, verify_arc, ArcResult};
+pub use dkim::{
+    verify_dkim, verify_dkim_at, Canonicalization, DkimPublicKey, DkimResult, DkimSigner,
+    DkimSigningKey, DkimStatus, SigningAlgorithm,
+};
+pub use dmarc::{
+    domains_aligned, evaluate_dmarc, organizational_domain, AlignmentMode, DmarcEvaluation,
+    DmarcPolicy, DmarcRecord, DmarcRuaEvent,
+};
+pub use dns::{DnsResolver, HickoryDnsResolver, MockDnsResolver, DEFAULT_DNS_TIMEOUT};
+pub use dnsbl::{check_dnsbl_parallel, check_uribl_parallel, reverse_ipv4, reverse_ipv6};
+pub use spf::{evaluate_spf, evaluate_spf_full, SpfResult};
 
-/// Standardized authentication outcome.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum AuthOutcome {
-    Pass,
-    Fail,
-    SoftFail,
-    Neutral,
-    None,
-}
-
-/// Evaluate SPF (RFC 7208) for the given sender domain and client IP.
-pub async fn evaluate_spf(
-    resolver: &dyn DnsResolver,
-    domain: &str,
-    client_ip: IpAddr,
-) -> Result<AuthOutcome, MxShieldError> {
-    evaluate_spf_depth(resolver, domain, client_ip, 0).await
-}
-
-async fn evaluate_spf_depth(
-    resolver: &dyn DnsResolver,
-    domain: &str,
-    client_ip: IpAddr,
-    depth: usize,
-) -> Result<AuthOutcome, MxShieldError> {
-    if depth > 10 {
-        return Ok(AuthOutcome::Neutral);
-    }
-    let records = resolver.lookup_txt(domain).await?;
-    let Some(spf) = records
-        .iter()
-        .find(|r| r.trim_start().to_ascii_lowercase().starts_with("v=spf1"))
-    else {
-        return Ok(AuthOutcome::None);
-    };
-
-    for token in spf.split_whitespace().skip(1) {
-        let (qualifier, mech) = match token.as_bytes().first() {
-            Some(b'+') => (AuthOutcome::Pass, &token[1..]),
-            Some(b'-') => (AuthOutcome::Fail, &token[1..]),
-            Some(b'~') => (AuthOutcome::SoftFail, &token[1..]),
-            Some(b'?') => (AuthOutcome::Neutral, &token[1..]),
-            _ => (AuthOutcome::Pass, token),
-        };
-
-        let lower = mech.to_ascii_lowercase();
-        if lower == "all" {
-            return Ok(qualifier);
-        } else if let Some(cidr) = lower.strip_prefix("ip4:") {
-            if let IpAddr::V4(v4) = client_ip {
-                if ipv4_matches_cidr(v4, cidr) {
-                    return Ok(qualifier);
-                }
-            }
-        } else if let Some(inc) = lower.strip_prefix("include:") {
-            let sub = Box::pin(evaluate_spf_depth(resolver, inc, client_ip, depth + 1)).await?;
-            if sub == AuthOutcome::Pass {
-                return Ok(qualifier);
-            }
-        }
-    }
-
-    Ok(AuthOutcome::Neutral)
-}
-
-/// Check whether an IPv4 address belongs to an IPv4 address or CIDR block.
-pub fn ipv4_matches_cidr(ip: Ipv4Addr, cidr: &str) -> bool {
-    if let Some((net_str, prefix_str)) = cidr.split_once('/') {
-        let Ok(net) = net_str.parse::<Ipv4Addr>() else {
-            return false;
-        };
-        let Ok(prefix) = prefix_str.parse::<u32>() else {
-            return false;
-        };
-        if prefix == 0 {
-            return true;
-        }
-        if prefix > 32 {
-            return false;
-        }
-        let mask = !0u32 << (32 - prefix);
-        (u32::from(ip) & mask) == (u32::from(net) & mask)
-    } else {
-        cidr.parse::<Ipv4Addr>().is_ok_and(|target| target == ip)
-    }
-}
-
-/// Parsed DKIM-Signature tag-value fields.
-#[derive(Debug, Clone)]
-pub struct DkimInfo {
-    pub domain: String,
-    pub selector: String,
-    pub body_hash: String,
-    pub outcome: AuthOutcome,
-}
-
-/// Evaluate DKIM-Signature header presence, DNS key lookup, and SHA-256 body hash verification.
-pub async fn evaluate_dkim(
-    resolver: &dyn DnsResolver,
-    ctx: &ScanContext,
-) -> Result<Option<DkimInfo>, MxShieldError> {
-    let Some(sig_hdr) = ctx.message.header("DKIM-Signature") else {
-        return Ok(None);
-    };
-    let tags = parse_tag_list(sig_hdr);
-    let (Some(domain), Some(selector), Some(bh)) = (
-        tags.get("d").cloned(),
-        tags.get("s").cloned(),
-        tags.get("bh").cloned(),
-    ) else {
-        return Ok(Some(DkimInfo {
-            domain: String::new(),
-            selector: String::new(),
-            body_hash: String::new(),
-            outcome: AuthOutcome::Fail,
-        }));
-    };
-
-    let key_domain = format!("{selector}._domainkey.{domain}");
-    let txt_records = resolver.lookup_txt(&key_domain).await?;
-    let has_key = txt_records.iter().any(|r| {
-        let key_tags = parse_tag_list(r);
-        key_tags.get("p").is_some_and(|p| !p.is_empty())
-    });
-
-    if !has_key {
-        return Ok(Some(DkimInfo {
-            domain,
-            selector,
-            body_hash: bh,
-            outcome: AuthOutcome::Fail,
-        }));
-    }
-
-    // Compute SHA-256 over canonicalized raw body (simple canonicalization)
-    let mut hasher = Sha256::new();
-    let canon = canonicalize_body_simple(&ctx.message.raw_body);
-    hasher.update(&canon);
-    let computed_bh = base64::engine::general_purpose::STANDARD.encode(hasher.finalize());
-
-    let outcome = if computed_bh == bh.trim() {
-        AuthOutcome::Pass
-    } else {
-        AuthOutcome::Fail
-    };
-
-    Ok(Some(DkimInfo {
-        domain,
-        selector,
-        body_hash: bh,
-        outcome,
-    }))
-}
-
-fn canonicalize_body_simple(raw: &[u8]) -> Vec<u8> {
-    let mut end = raw.len();
-    while end >= 2 && &raw[end - 2..end] == b"\r\n" {
-        end -= 2;
-    }
-    let mut out = raw[..end].to_vec();
-    out.extend_from_slice(b"\r\n");
-    out
-}
-
-/// Evaluate DMARC policy (RFC 7489) given the header From domain and SPF/DKIM results.
-pub async fn evaluate_dmarc(
-    resolver: &dyn DnsResolver,
-    from_domain: &str,
-    spf_domain: Option<&str>,
-    spf_outcome: AuthOutcome,
-    dkim: Option<&DkimInfo>,
-) -> Result<(AuthOutcome, Option<String>), MxShieldError> {
-    let lookup = format!("_dmarc.{from_domain}");
-    let records = resolver.lookup_txt(&lookup).await?;
-    let Some(rec) = records
-        .iter()
-        .find(|r| r.trim_start().to_ascii_lowercase().starts_with("v=dmarc1"))
-    else {
-        return Ok((AuthOutcome::None, None));
-    };
-
-    let tags = parse_tag_list(rec);
-    let policy = tags.get("p").cloned();
-
-    let spf_aligned = spf_outcome == AuthOutcome::Pass
-        && spf_domain.is_some_and(|d| domains_aligned(from_domain, d));
-    let dkim_aligned = dkim.is_some_and(|info| {
-        info.outcome == AuthOutcome::Pass && domains_aligned(from_domain, &info.domain)
-    });
-
-    let outcome = if spf_aligned || dkim_aligned {
-        AuthOutcome::Pass
-    } else {
-        AuthOutcome::Fail
-    };
-
-    Ok((outcome, policy))
-}
-
-fn domains_aligned(a: &str, b: &str) -> bool {
-    let a = a.to_ascii_lowercase();
-    let b = b.to_ascii_lowercase();
-    a == b || a.ends_with(&format!(".{b}")) || b.ends_with(&format!(".{a}"))
-}
-
-/// Evaluate ARC (RFC 8617) chain headers for structural validity and chain validation state.
-pub fn evaluate_arc(ctx: &ScanContext) -> AuthOutcome {
-    let seals = ctx.message.headers_named("ARC-Seal");
-    let sigs = ctx.message.headers_named("ARC-Message-Signature");
-    let aars = ctx.message.headers_named("ARC-Authentication-Results");
-
-    if seals.is_empty() && sigs.is_empty() && aars.is_empty() {
-        return AuthOutcome::None;
-    }
-
-    if seals.len() != sigs.len() || seals.len() != aars.len() {
-        return AuthOutcome::Fail;
-    }
-
-    for seal in &seals {
-        let tags = parse_tag_list(seal);
-        if tags
-            .get("cv")
-            .is_some_and(|cv| cv.eq_ignore_ascii_case("fail"))
-        {
-            return AuthOutcome::Fail;
-        }
-    }
-
-    AuthOutcome::Pass
-}
-
-/// Parse RFC 6376 / RFC 7489 semicolon-delimited tag=value lists.
-pub fn parse_tag_list(input: &str) -> HashMap<String, String> {
-    let mut map = HashMap::new();
-    for part in input.split(';') {
-        if let Some((k, v)) = part.split_once('=') {
-            let key = k.trim().to_ascii_lowercase();
-            let val = v.trim().to_string();
-            if !key.is_empty() {
-                map.insert(key, val);
-            }
-        }
-    }
-    map
-}
-
-/// Reverse IPv4 octets for DNSBL queries (e.g. 1.2.3.4 -> 4.3.2.1.zen.spamhaus.org).
-pub fn reverse_ipv4_for_dnsbl(ip: Ipv4Addr, zone: &str) -> String {
-    let [a, b, c, d] = ip.octets();
-    format!("{d}.{c}.{b}.{a}.{zone}")
-}
-
-/// Extract the host/domain portion from an HTTP(S) URL.
-pub fn extract_url_host(url: &str) -> Option<String> {
-    let rest = url
-        .strip_prefix("https://")
-        .or_else(|| url.strip_prefix("http://"))?;
-    let host_port = rest.split('/').next()?;
-    let host_only = host_port.rsplit('@').next()?;
-    let host = host_only.split(':').next()?.trim().to_ascii_lowercase();
-    if host.is_empty() {
-        None
-    } else {
-        Some(host)
-    }
-}
-
-/// Rule evaluating SPF, DKIM, DMARC, ARC, and DNSBL/SURBL reputation checks.
+/// ScoringEngine Rule evaluating SPF, DKIM, DMARC, ARC, DNSBL, and URIBL.
 pub struct AuthAndReputationRule {
     config: AuthConfig,
-    resolver: Arc<dyn DnsResolver>,
+    dns: Arc<dyn DnsResolver>,
+    rua_events: RwLock<Vec<DmarcRuaEvent>>,
 }
 
 impl std::fmt::Debug for AuthAndReputationRule {
@@ -299,9 +43,21 @@ impl std::fmt::Debug for AuthAndReputationRule {
 }
 
 impl AuthAndReputationRule {
-    /// Create a new authentication and DNSBL rule with the given resolver.
-    pub fn new(config: AuthConfig, resolver: Arc<dyn DnsResolver>) -> Self {
-        Self { config, resolver }
+    /// Construct an AuthAndReputationRule backed by the provided DnsResolver.
+    pub fn new(config: AuthConfig, dns: Arc<dyn DnsResolver>) -> Self {
+        Self {
+            config,
+            dns,
+            rua_events: RwLock::new(Vec::new()),
+        }
+    }
+
+    /// Drain collected DMARC RUA aggregate report events for export.
+    pub fn drain_rua_events(&self) -> Vec<DmarcRuaEvent> {
+        self.rua_events
+            .write()
+            .map(|mut guard| std::mem::take(&mut *guard))
+            .unwrap_or_default()
     }
 }
 
@@ -311,6 +67,7 @@ impl Rule for AuthAndReputationRule {
         "auth_and_reputation"
     }
 
+    #[tracing::instrument(skip(self, ctx), fields(client_ip = ?ctx.client_ip, from = ?ctx.message.from_domain()))]
     async fn evaluate(&self, ctx: &ScanContext) -> Result<Vec<SymbolHit>, MxShieldError> {
         if !self.config.enabled {
             return Ok(Vec::new());
@@ -318,137 +75,145 @@ impl Rule for AuthAndReputationRule {
 
         let mut hits = Vec::new();
         let sender_domain = ctx.sender_domain();
+        let from_domain = ctx.message.from_domain();
 
-        // 1. SPF
-        let mut spf_outcome = AuthOutcome::None;
+        // 1. SPF (RFC 7208)
+        let mut spf_result = SpfResult::None;
         if self.config.check_spf {
             if let (Some(ip), Some(dom)) = (ctx.client_ip, sender_domain.as_deref()) {
-                spf_outcome = evaluate_spf(self.resolver.as_ref(), dom, ip).await?;
-                match spf_outcome {
-                    AuthOutcome::Pass => {
-                        hits.push(
-                            SymbolHit::new("SPF_PASS", -0.5, "SPF check passed").with_option(dom),
-                        );
-                    }
-                    AuthOutcome::Fail => {
-                        hits.push(
-                            SymbolHit::new("SPF_FAIL", 5.0, "SPF hard fail").with_option(dom),
-                        );
-                    }
-                    AuthOutcome::SoftFail => {
-                        hits.push(
-                            SymbolHit::new("SPF_SOFTFAIL", 2.0, "SPF soft fail").with_option(dom),
-                        );
-                    }
-                    _ => {}
+                let sender = ctx.envelope_from.as_deref().unwrap_or("postmaster@unknown");
+                let helo = ctx.helo.as_deref().unwrap_or(dom);
+                spf_result = evaluate_spf_full(self.dns.as_ref(), ip, dom, sender, helo).await;
+                match spf_result {
+                    SpfResult::Pass => hits.push(
+                        SymbolHit::new("SPF_PASS", -0.5, "SPF validation passed").with_option(dom),
+                    ),
+                    SpfResult::Fail => hits.push(
+                        SymbolHit::new("SPF_FAIL", 4.0, "SPF hard fail (-all)").with_option(dom),
+                    ),
+                    SpfResult::SoftFail => hits.push(
+                        SymbolHit::new("SPF_SOFTFAIL", 2.0, "SPF soft fail (~all)")
+                            .with_option(dom),
+                    ),
+                    SpfResult::PermError => hits.push(
+                        SymbolHit::new("SPF_PERMERROR", 1.5, "SPF permanent DNS/syntax error")
+                            .with_option(dom),
+                    ),
+                    SpfResult::TempError => hits.push(
+                        SymbolHit::new("SPF_TEMPERROR", 0.5, "SPF temporary DNS error")
+                            .with_option(dom),
+                    ),
+                    SpfResult::Neutral | SpfResult::None => {}
                 }
             }
         }
 
-        // 2. DKIM
-        let mut dkim_info = None;
+        // 2. DKIM (RFC 6376)
+        let mut dkim_results = Vec::new();
         if self.config.check_dkim {
-            dkim_info = evaluate_dkim(self.resolver.as_ref(), ctx).await?;
-            if let Some(ref info) = dkim_info {
-                match info.outcome {
-                    AuthOutcome::Pass => {
-                        hits.push(
-                            SymbolHit::new("DKIM_PASS", -0.5, "DKIM signature body hash verified")
-                                .with_option(info.domain.clone()),
-                        );
-                    }
-                    AuthOutcome::Fail => {
-                        hits.push(
-                            SymbolHit::new("DKIM_FAIL", 3.5, "DKIM signature verification failed")
-                                .with_option(info.domain.clone()),
-                        );
-                    }
-                    _ => {}
-                }
-            }
-        }
-
-        // 3. DMARC
-        if self.config.check_dmarc {
-            if let Some(from_dom) = ctx.message.from_domain() {
-                let (dmarc_outcome, policy) = evaluate_dmarc(
-                    self.resolver.as_ref(),
-                    &from_dom,
-                    sender_domain.as_deref(),
-                    spf_outcome,
-                    dkim_info.as_ref(),
-                )
-                .await?;
-                match dmarc_outcome {
-                    AuthOutcome::Pass => {
-                        hits.push(
-                            SymbolHit::new("DMARC_PASS", -0.5, "DMARC alignment passed")
-                                .with_option(from_dom),
-                        );
-                    }
-                    AuthOutcome::Fail => {
-                        let weight = match policy.as_deref() {
-                            Some("reject") => 6.0,
-                            Some("quarantine") => 4.0,
-                            _ => 2.0,
-                        };
-                        hits.push(
-                            SymbolHit::new("DMARC_FAIL", weight, "DMARC alignment failed")
-                                .with_option(format!(
-                                    "{from_dom} (p={})",
-                                    policy.as_deref().unwrap_or("none")
-                                )),
-                        );
-                    }
-                    _ => {}
-                }
-            }
-        }
-
-        // 4. ARC
-        if self.config.check_arc {
-            match evaluate_arc(ctx) {
-                AuthOutcome::Pass => {
-                    hits.push(SymbolHit::new("ARC_PASS", -0.2, "ARC chain valid"));
-                }
-                AuthOutcome::Fail => {
-                    hits.push(SymbolHit::new(
-                        "ARC_FAIL",
-                        2.5,
-                        "ARC chain validation failed",
-                    ));
-                }
-                _ => {}
-            }
-        }
-
-        // 5. IP DNSBL / RBL
-        if let Some(IpAddr::V4(v4)) = ctx.client_ip {
-            for zone in &self.config.dnsbl_zones {
-                let query = reverse_ipv4_for_dnsbl(v4, zone);
-                if !self.resolver.lookup_a(&query).await?.is_empty() {
+            dkim_results = verify_dkim(self.dns.as_ref(), &ctx.raw_message).await;
+            let any_pass = dkim_results.iter().any(|r| r.status == DkimStatus::Pass);
+            if any_pass {
+                for r in dkim_results.iter().filter(|r| r.status == DkimStatus::Pass) {
                     hits.push(
-                        SymbolHit::new("DNSBL_LISTED", 6.5, "Client IP is listed on a DNSBL")
-                            .with_option(format!("{v4} @ {zone}")),
+                        SymbolHit::new("DKIM_PASS", -0.5, "Valid DKIM cryptographic signature")
+                            .with_option(format!("{}:{}", r.domain, r.algorithm)),
+                    );
+                }
+            } else if !dkim_results.is_empty() {
+                for r in &dkim_results {
+                    let reason = r.reason.as_deref().unwrap_or("verification failed");
+                    hits.push(
+                        SymbolHit::new("DKIM_FAIL", 2.5, format!("DKIM failure: {reason}"))
+                            .with_option(r.domain.clone()),
                     );
                 }
             }
         }
 
-        // 6. URL SURBL
-        for url in &ctx.message.urls {
-            if let Some(host) = extract_url_host(url) {
-                for zone in &self.config.surbl_zones {
-                    let query = format!("{host}.{zone}");
-                    if !self.resolver.lookup_a(&query).await?.is_empty() {
+        // 3. DMARC (RFC 7489)
+        if self.config.check_dmarc {
+            if let Some(fdom) = from_domain.as_deref() {
+                let eval = evaluate_dmarc(
+                    self.dns.as_ref(),
+                    fdom,
+                    sender_domain.as_deref(),
+                    spf_result,
+                    &dkim_results,
+                    ctx.client_ip,
+                    self.config.dmarc_emit_rua_events,
+                )
+                .await;
+
+                if let Some(evt) = eval.rua_event {
+                    if let Ok(mut guard) = self.rua_events.write() {
+                        guard.push(evt);
+                    }
+                }
+
+                if eval.record.is_some() {
+                    if eval.pass {
                         hits.push(
-                            SymbolHit::new("SURBL_LISTED", 5.5, "Message URL host listed on SURBL")
-                                .with_option(format!("{host} @ {zone}")),
+                            SymbolHit::new("DMARC_PASS", -0.5, "DMARC alignment passed")
+                                .with_option(fdom),
+                        );
+                    } else {
+                        let score = match eval.applied_policy {
+                            DmarcPolicy::Reject => 6.0,
+                            DmarcPolicy::Quarantine => 4.0,
+                            DmarcPolicy::None => 1.0,
+                        };
+                        hits.push(
+                            SymbolHit::new(
+                                "DMARC_FAIL",
+                                score,
+                                format!("DMARC failed with policy {:?}", eval.applied_policy),
+                            )
+                            .with_option(fdom),
                         );
                     }
                 }
             }
         }
+
+        // 4. ARC (RFC 8617)
+        if self.config.check_arc {
+            match verify_arc(self.dns.as_ref(), &ctx.raw_message).await {
+                ArcResult::Pass => hits.push(SymbolHit::new(
+                    "ARC_PASS",
+                    -0.3,
+                    "Valid ARC authenticated received chain",
+                )),
+                ArcResult::Fail => hits.push(SymbolHit::new(
+                    "ARC_FAIL",
+                    2.0,
+                    "ARC chain cryptographic or sequence validation failed",
+                )),
+                ArcResult::None => {}
+            }
+        }
+
+        // 5. Parallel DNSBL (IPv4 & IPv6)
+        if let Some(ip) = ctx.client_ip {
+            let dnsbl_hits = check_dnsbl_parallel(
+                Arc::clone(&self.dns),
+                ip,
+                &self.config.dnsbl_zones,
+                &self.config.dnsbl_weights,
+            )
+            .await;
+            hits.extend(dnsbl_hits);
+        }
+
+        // 6. Parallel URIBL / SURBL
+        let uribl_hits = check_uribl_parallel(
+            Arc::clone(&self.dns),
+            &ctx.message.urls,
+            &self.config.surbl_zones,
+            &self.config.uribl_weights,
+        )
+        .await;
+        hits.extend(uribl_hits);
 
         Ok(hits)
     }
@@ -456,64 +221,251 @@ impl Rule for AuthAndReputationRule {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+    use std::sync::Arc;
+
+    use rand::rngs::OsRng;
+    use rsa::RsaPrivateKey;
+
     use super::*;
 
     #[tokio::test]
-    async fn evaluates_spf_dkim_dmarc_and_dnsbl_with_mock_dns() {
+    async fn spf_recursive_include_ip4_ip6_mx_and_10_lookup_permerror() {
+        let dns = MockDnsResolver::default();
+        dns.add_txt(
+            "example.com",
+            vec!["v=spf1 include:_spf.partner.example ip6:2001:db8::/32 mx -all".into()],
+        );
+        dns.add_txt(
+            "_spf.partner.example",
+            vec!["v=spf1 ip4:203.0.113.0/24 ~all".into()],
+        );
+        dns.add_mx("example.com", vec!["mail.example.com".into()]);
+        dns.add_a("mail.example.com", vec![Ipv4Addr::new(198, 51, 100, 10)]);
+
+        assert_eq!(
+            evaluate_spf(
+                &dns,
+                IpAddr::V4(Ipv4Addr::new(203, 0, 113, 42)),
+                "example.com"
+            )
+            .await,
+            SpfResult::Pass
+        );
+        assert_eq!(
+            evaluate_spf(
+                &dns,
+                IpAddr::V6("2001:db8::1234".parse::<Ipv6Addr>().expect("v6")),
+                "example.com"
+            )
+            .await,
+            SpfResult::Pass
+        );
+        assert_eq!(
+            evaluate_spf(
+                &dns,
+                IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10)),
+                "example.com"
+            )
+            .await,
+            SpfResult::Pass
+        );
+        assert_eq!(
+            evaluate_spf(&dns, IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)), "example.com").await,
+            SpfResult::Fail
+        );
+
+        // 11-deep include chain must hit the RFC 7208 10-DNS-lookup PermError limit.
+        for i in 0..12 {
+            dns.add_txt(
+                format!("chain{i}.example"),
+                vec![format!("v=spf1 include:chain{}.example -all", i + 1)],
+            );
+        }
+        dns.add_txt(
+            "chain12.example",
+            vec!["v=spf1 ip4:198.51.100.1 -all".into()],
+        );
+        assert_eq!(
+            evaluate_spf(
+                &dns,
+                IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1)),
+                "chain0.example"
+            )
+            .await,
+            SpfResult::PermError
+        );
+    }
+
+    #[tokio::test]
+    async fn real_ed25519_and_rsa_dkim_roundtrip_tamper_and_dmarc_alignment() {
         let dns = Arc::new(MockDnsResolver::default());
-        dns.add_txt("example.com", vec!["v=spf1 ip4:203.0.113.0/24 -all".into()]);
-        dns.add_txt("_dmarc.example.com", vec!["v=DMARC1; p=reject".into()]);
+        let raw_msg = concat!(
+            "From: Alice <alice@mail.example.com>\r\n",
+            "To: Bob <bob@example.org>\r\n",
+            "Subject: Quarterly Financials\r\n",
+            "Date: Fri, 18 Dec 2026 12:00:00 +0000\r\n",
+            "Message-ID: <msg1@mail.example.com>\r\n",
+            "\r\n",
+            "Hello Bob,\r\nHere are the Q4 numbers.\r\n"
+        )
+        .as_bytes();
+
+        // Ed25519 sign + verify
+        let ed_key = DkimSigningKey::Ed25519(ed25519_dalek::SigningKey::generate(&mut OsRng));
+        dns.add_txt(
+            "ed1._domainkey.example.com",
+            vec![ed_key.dns_txt_record().expect("txt")],
+        );
+        let ed_signer = DkimSigner::new("example.com", "ed1", ed_key);
+        let ed_signed = ed_signer
+            .sign_message(raw_msg, 1_700_000_000)
+            .expect("sign ed");
+
+        let res = verify_dkim_at(dns.as_ref(), &ed_signed, 1_700_000_010).await;
+        assert_eq!(res.len(), 1);
+        assert_eq!(res[0].status, DkimStatus::Pass);
+        assert_eq!(res[0].algorithm, "ed25519-sha256");
+
+        // Tamper body -> Fail
+        let mut tampered = ed_signed.clone();
+        tampered.extend_from_slice(b"TAMPERED");
+        let res_tampered = verify_dkim_at(dns.as_ref(), &tampered, 1_700_000_010).await;
+        assert_eq!(res_tampered[0].status, DkimStatus::Fail);
+
+        // RSA-2048 sign + verify
+        let rsa_priv = RsaPrivateKey::new(&mut OsRng, 2048).expect("rsa keygen");
+        let rsa_key = DkimSigningKey::Rsa(Box::new(rsa_priv));
+        dns.add_txt(
+            "rsa1._domainkey.example.com",
+            vec![rsa_key.dns_txt_record().expect("txt")],
+        );
+        let rsa_signer = DkimSigner::new("example.com", "rsa1", rsa_key);
+        let rsa_signed = rsa_signer
+            .sign_message(raw_msg, 1_700_000_000)
+            .expect("sign rsa");
+
+        let rsa_res = verify_dkim_at(dns.as_ref(), &rsa_signed, 1_700_000_010).await;
+        assert_eq!(rsa_res.len(), 1);
+        assert_eq!(rsa_res[0].status, DkimStatus::Pass);
+        assert_eq!(rsa_res[0].algorithm, "rsa-sha256");
+
+        // DMARC org-domain fallback + relaxed alignment + RUA event emission
+        dns.add_txt(
+            "_dmarc.example.com",
+            vec!["v=DMARC1; p=reject; adkim=r; rua=mailto:dmarc@example.com".into()],
+        );
+        let dmarc = evaluate_dmarc(
+            dns.as_ref(),
+            "mail.example.com",
+            None,
+            SpfResult::None,
+            &rsa_res,
+            Some(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 5))),
+            true,
+        )
+        .await;
+        assert!(dmarc.pass);
+        assert!(dmarc.dkim_aligned);
+        assert!(dmarc.rua_event.is_some());
+
+        // Strict adkim=s must fail when From is mail.example.com and d=example.com
+        dns.add_txt(
+            "_dmarc.example.com",
+            vec!["v=DMARC1; p=reject; adkim=s; rua=mailto:dmarc@example.com".into()],
+        );
+        let dmarc_strict = evaluate_dmarc(
+            dns.as_ref(),
+            "mail.example.com",
+            None,
+            SpfResult::None,
+            &rsa_res,
+            Some(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 5))),
+            true,
+        )
+        .await;
+        assert!(!dmarc_strict.pass);
+        assert_eq!(dmarc_strict.applied_policy, DmarcPolicy::Reject);
+    }
+
+    #[tokio::test]
+    async fn arc_chain_sign_and_verify_pass_and_tamper_fail() {
+        let dns = MockDnsResolver::default();
+        let key = DkimSigningKey::Ed25519(ed25519_dalek::SigningKey::generate(&mut OsRng));
+        dns.add_txt(
+            "arc1._domainkey.relay.example",
+            vec![key.dns_txt_record().expect("txt")],
+        );
+
+        let raw =
+            b"From: a@example.com\r\nTo: b@example.org\r\nSubject: Forwarded\r\n\r\nBody text\r\n";
+        let sealed = sign_arc_set(
+            raw,
+            "relay.example",
+            "arc1",
+            "spf=pass",
+            &key,
+            1_700_000_000,
+        )
+        .expect("arc sign");
+
+        assert_eq!(verify_arc(&dns, &sealed).await, ArcResult::Pass);
+
+        let mut tampered = sealed.clone();
+        tampered.extend_from_slice(b"extra");
+        assert_eq!(verify_arc(&dns, &tampered).await, ArcResult::Fail);
+    }
+
+    #[tokio::test]
+    async fn dnsbl_ipv4_ipv6_and_uribl_parallel_checks() {
+        let dns = Arc::new(MockDnsResolver::default());
         dns.add_a(
             "42.113.0.203.zen.spamhaus.org",
             vec![Ipv4Addr::new(127, 0, 0, 2)],
         );
-
-        let raw = concat!(
-            "From: sender@example.com\r\n",
-            "To: rcpt@example.org\r\n",
-            "Subject: Test\r\n",
-            "\r\n",
-            "Hello world\r\n"
+        dns.add_a(
+            "evil-phish.example.multi.surbl.org",
+            vec![Ipv4Addr::new(127, 0, 0, 64)],
         );
-        let mut ctx = ScanContext::from_raw(raw.as_bytes().to_vec()).expect("parse");
-        ctx.client_ip = Some(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 42)));
-        ctx.envelope_from = Some("sender@example.com".into());
 
-        let cfg = AuthConfig {
-            dnsbl_zones: vec!["zen.spamhaus.org".into()],
-            surbl_zones: vec![],
-            ..AuthConfig::default()
-        };
-        let rule = AuthAndReputationRule::new(cfg, dns);
-        let hits = rule.evaluate(&ctx).await.expect("eval");
+        let v6: Ipv6Addr = "2001:db8::1".parse().expect("v6");
+        let rev6 = reverse_ipv6(v6);
+        dns.add_a(
+            format!("{rev6}.zen.spamhaus.org"),
+            vec![Ipv4Addr::new(127, 0, 0, 2)],
+        );
 
-        assert!(hits.iter().any(|h| h.name == "SPF_PASS"));
-        assert!(hits.iter().any(|h| h.name == "DMARC_PASS"));
-        assert!(hits.iter().any(|h| h.name == "DNSBL_LISTED"));
-    }
+        let mut weights = HashMap::new();
+        weights.insert("zen.spamhaus.org".into(), 6.5);
 
-    #[tokio::test]
-    async fn detects_spf_and_dmarc_fail() {
-        let dns = Arc::new(MockDnsResolver::default());
-        dns.add_txt("bank.example", vec!["v=spf1 ip4:198.51.100.1 -all".into()]);
-        dns.add_txt("_dmarc.bank.example", vec!["v=DMARC1; p=reject".into()]);
+        let v4_hits = check_dnsbl_parallel(
+            Arc::clone(&dns) as Arc<dyn DnsResolver>,
+            IpAddr::V4(Ipv4Addr::new(203, 0, 113, 42)),
+            &["zen.spamhaus.org".into()],
+            &weights,
+        )
+        .await;
+        assert_eq!(v4_hits.len(), 1);
+        assert!((v4_hits[0].score - 6.5).abs() < 0.01);
 
-        let raw = b"From: security@bank.example\r\nTo: victim@example.org\r\nSubject: Urgent\r\n\r\nVerify now";
-        let mut ctx = ScanContext::from_raw(raw.to_vec()).expect("parse");
-        ctx.client_ip = Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 99)));
-        ctx.envelope_from = Some("security@bank.example".into());
+        let v6_hits = check_dnsbl_parallel(
+            Arc::clone(&dns) as Arc<dyn DnsResolver>,
+            IpAddr::V6(v6),
+            &["zen.spamhaus.org".into()],
+            &weights,
+        )
+        .await;
+        assert_eq!(v6_hits.len(), 1);
 
-        let cfg = AuthConfig {
-            dnsbl_zones: vec![],
-            surbl_zones: vec![],
-            ..AuthConfig::default()
-        };
-        let rule = AuthAndReputationRule::new(cfg, dns);
-        let hits = rule.evaluate(&ctx).await.expect("eval");
-
-        assert!(hits.iter().any(|h| h.name == "SPF_FAIL"));
-        assert!(hits
-            .iter()
-            .any(|h| h.name == "DMARC_FAIL" && (h.score - 6.0).abs() < 0.01));
+        let uri_hits = check_uribl_parallel(
+            dns as Arc<dyn DnsResolver>,
+            &["https://evil-phish.example/login".into()],
+            &["multi.surbl.org".into()],
+            &HashMap::new(),
+        )
+        .await;
+        assert_eq!(uri_hits.len(), 1);
+        assert_eq!(uri_hits[0].name, "URIBL_LISTED");
     }
 }

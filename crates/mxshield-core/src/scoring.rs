@@ -37,6 +37,17 @@ impl Action {
             Self::Reject => "reject",
         }
     }
+
+    /// Rspamd `/checkv2` compatible action string.
+    pub fn as_rspamd_str(self) -> &'static str {
+        match self {
+            Self::Accept => "no action",
+            Self::AddHeader => "add header",
+            Self::Greylist => "greylist",
+            Self::SoftReject => "soft reject",
+            Self::Reject => "reject",
+        }
+    }
 }
 
 /// A single rule match contributing a weight to the total message score.
@@ -79,6 +90,8 @@ pub struct ScanContext {
     pub envelope_to: Vec<String>,
     pub authenticated: bool,
     pub hostname: String,
+    /// Optional mailbox user identifier for per-user Bayes learning/classification.
+    pub user: Option<String>,
 }
 
 impl ScanContext {
@@ -94,6 +107,7 @@ impl ScanContext {
             envelope_to: Vec::new(),
             authenticated: false,
             hostname: "mxshield.local".into(),
+            user: None,
         })
     }
 
@@ -161,6 +175,16 @@ impl ScoringEngine {
     /// Number of registered rules.
     pub fn rule_count(&self) -> usize {
         self.rules.len()
+    }
+
+    /// Return configured score thresholds.
+    pub fn thresholds(&self) -> &ThresholdsConfig {
+        &self.thresholds
+    }
+
+    /// Return configured per-symbol weight overrides.
+    pub fn weight_overrides(&self) -> &HashMap<String, f64> {
+        &self.weight_overrides
     }
 
     /// Run all registered rules against ctx and return a `ScanVerdict`.

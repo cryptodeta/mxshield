@@ -17,8 +17,11 @@ base64.workspace = true
 hickory-resolver.workspace = true
 mxshield-core.workspace = true
 serde.workspace = true
+ed25519-dalek.workspace = true
+rsa.workspace = true
 sha2.workspace = true
+tokio.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
-tokio.workspace = true
+rand.workspace = true

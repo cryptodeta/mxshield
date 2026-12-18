@@ -1,3 +1,5 @@
+//! Standalone CLI and HTTP/Milter daemon for the mxshield anti-spam and MIME security engine.
+
 use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -26,11 +28,14 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Commands {
-    /// Run the standalone HTTP scan/learn daemon.
+    /// Run the standalone HTTP (Rspamd /checkv2 + /v1/*) and optional Milter TCP daemon.
     Serve {
         /// Override HTTP bind address (e.g. 0.0.0.0:11333).
         #[arg(short, long)]
         bind: Option<String>,
+        /// Optional Milter TCP bind address (e.g. 0.0.0.0:11332).
+        #[arg(short, long)]
+        milter_bind: Option<String>,
     },
     /// Scan a raw RFC 5322 (.eml) file and print the spam verdict.
     Scan {
@@ -48,6 +53,9 @@ enum Commands {
         /// Optional SMTP HELO/EHLO hostname.
         #[arg(long)]
         helo: Option<String>,
+        /// Optional mailbox user scope for per-user Bayes classification.
+        #[arg(long)]
+        user: Option<String>,
         /// Disable live DNS lookups (use offline mock resolver).
         #[arg(long)]
         offline: bool,
@@ -61,8 +69,11 @@ enum Commands {
         class: LearnClass,
         /// Path to the raw email file.
         file: PathBuf,
+        /// Optional mailbox user scope (defaults to global).
+        #[arg(long)]
+        user: Option<String>,
     },
-    /// Run deep attachment, OOXML/OLE2 macro, and phishing URL inspection on a .eml file.
+    /// Run deep attachment, OOXML/OLE2 macro, PDF, and phishing URL inspection on a .eml file.
     Inspect {
         /// Path to the raw email file.
         file: PathBuf,
@@ -87,7 +98,7 @@ async fn main() {
         .init();
 
     if let Err(err) = run().await {
-        eprintln!("error: {err}");
+        tracing::error!(error = %err, "mxshield exited with error");
         std::process::exit(1);
     }
 }
@@ -98,13 +109,17 @@ async fn run() -> Result<(), MxShieldError> {
         Some(path) => MxShieldConfig::from_file(path)?,
         None => MxShieldConfig::default(),
     };
+    config.validate()?;
 
     match cli.command {
-        Commands::Serve { bind } => {
+        Commands::Serve { bind, milter_bind } => {
             if let Some(addr) = bind {
                 config.server.bind = addr;
             }
-            serve(config).await?;
+            if let Some(maddr) = milter_bind {
+                config.server.milter_bind = Some(maddr);
+            }
+            serve(config).await
         }
         Commands::Scan {
             file,
@@ -112,77 +127,73 @@ async fn run() -> Result<(), MxShieldError> {
             from,
             rcpt,
             helo,
+            user,
             offline,
             json,
         } => {
             let raw = std::fs::read(&file)?;
-            let mut ctx = ScanContext::from_raw(raw)?;
-            ctx.client_ip = ip;
-            ctx.envelope_from = from;
-            ctx.envelope_to = rcpt;
-            ctx.helo = helo;
-            ctx.hostname.clone_from(&config.server.hostname);
-
             let dns = if offline {
                 Some(Arc::new(MockDnsResolver::default()) as Arc<dyn mxshield_auth::DnsResolver>)
             } else {
                 None
             };
-            let state = build_app_state(config, dns)?;
-            let verdict = state.engine.scan(&ctx).await?;
+            let state = build_app_state(config.clone(), dns)?;
+            let mut ctx = ScanContext::from_raw(raw)?;
+            ctx.client_ip = ip;
+            ctx.envelope_from = from;
+            ctx.envelope_to = rcpt;
+            ctx.helo = helo;
+            ctx.user = user;
+            ctx.hostname = config.server.hostname;
 
+            let verdict = state.engine.scan(&ctx).await?;
             if json {
-                let pretty = serde_json::to_string_pretty(&verdict)
-                    .map_err(|e| MxShieldError::Config(e.to_string()))?;
-                println!("{pretty}");
+                let out = serde_json::to_string_pretty(&verdict)
+                    .map_err(|err| MxShieldError::Config(err.to_string()))?;
+                println!("{out}");
             } else {
-                println!("Action : {}", verdict.action.as_str());
-                println!("Score  : {:.2}", verdict.score);
-                println!("Time   : {} ms", verdict.duration_ms);
-                println!("Symbols:");
-                if verdict.symbols.is_empty() {
-                    println!("  (none)");
-                } else {
-                    for sym in &verdict.symbols {
-                        let opts = if sym.options.is_empty() {
-                            String::new()
-                        } else {
-                            format!(" [{}]", sym.options.join(", "))
-                        };
-                        println!(
-                            "  {:28} {:+6.2}  {}{}",
-                            sym.name, sym.score, sym.description, opts
-                        );
-                    }
-                }
-                println!("Headers:");
-                for (k, v) in &verdict.headers {
-                    println!("  {k}: {v}");
+                println!(
+                    "Action: {} | Score: {:.2} | Duration: {}ms",
+                    verdict.action.as_str(),
+                    verdict.score,
+                    verdict.duration_ms
+                );
+                for sym in &verdict.symbols {
+                    println!("  {:>6.2}  {:<28} {}", sym.score, sym.name, sym.description);
                 }
             }
+            Ok(())
         }
-        Commands::Learn { class, file } => {
+        Commands::Learn { class, file, user } => {
             let raw = std::fs::read(&file)?;
-            let msg = ParsedMessage::parse(&raw)?;
-            let dns =
-                Some(Arc::new(MockDnsResolver::default()) as Arc<dyn mxshield_auth::DnsResolver>);
-            let state = build_app_state(config, dns)?;
-            let (label, tokens) = match class {
-                LearnClass::Spam => ("spam", state.bayes.learn_spam(&msg).await?),
-                LearnClass::Ham => ("ham", state.bayes.learn_ham(&msg).await?),
+            let parsed = ParsedMessage::parse(&raw)?;
+            let state = build_app_state(
+                config,
+                Some(Arc::new(MockDnsResolver::default()) as Arc<dyn mxshield_auth::DnsResolver>),
+            )?;
+            let totals = match class {
+                LearnClass::Spam => state.bayes.learn_spam(&parsed, user.as_deref()).await?,
+                LearnClass::Ham => state.bayes.learn_ham(&parsed, user.as_deref()).await?,
             };
-            println!("Learned {label} ({tokens} tokens) from {}", file.display());
+            println!(
+                "Learned {:?} (scope={}, spam_docs={}, ham_docs={})",
+                class,
+                user.as_deref().unwrap_or("global"),
+                totals.spam_docs,
+                totals.ham_docs
+            );
+            Ok(())
         }
         Commands::Inspect { file, json } => {
             let raw = std::fs::read(&file)?;
-            let msg = ParsedMessage::parse(&raw)?;
-            let report = inspect_message(&msg, &config.inspect);
+            let parsed = ParsedMessage::parse(&raw)?;
+            let report = inspect_message(&parsed, &config.inspect);
             if json {
-                let pretty = serde_json::to_string_pretty(&report)
-                    .map_err(|e| MxShieldError::Config(e.to_string()))?;
-                println!("{pretty}");
+                let out = serde_json::to_string_pretty(&report)
+                    .map_err(|err| MxShieldError::Config(err.to_string()))?;
+                println!("{out}");
             } else {
-                println!("Attachments ({}):", report.attachments.len());
+                println!("Attachments: {}", report.attachments.len());
                 for att in &report.attachments {
                     println!(
                         "  - {} ({}, {} bytes, magic={})",
@@ -190,21 +201,19 @@ async fn run() -> Result<(), MxShieldError> {
                     );
                     for sym in &att.symbols {
                         println!(
-                            "      {:26} {:+6.2}  {}",
-                            sym.name, sym.score, sym.description
+                            "      {:>6.2}  {} - {}",
+                            sym.score, sym.name, sym.description
                         );
                     }
                 }
-                println!("URL Findings ({}):", report.url_symbols.len());
-                for sym in &report.url_symbols {
-                    println!(
-                        "  - {:26} {:+6.2}  {}",
-                        sym.name, sym.score, sym.description
-                    );
+                if !report.url_symbols.is_empty() {
+                    println!("Suspicious URLs:");
+                    for sym in &report.url_symbols {
+                        println!("  {:>6.2}  {} - {}", sym.score, sym.name, sym.description);
+                    }
                 }
             }
+            Ok(())
         }
     }
-
-    Ok(())
 }

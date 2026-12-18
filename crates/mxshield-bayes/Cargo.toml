@@ -16,7 +16,6 @@ async-trait.workspace = true
 mxshield-core.workspace = true
 redis.workspace = true
 serde.workspace = true
+tokio.workspace = true
 tracing.workspace = true
 
-[dev-dependencies]
-tokio.workspace = true

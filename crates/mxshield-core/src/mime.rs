@@ -27,6 +27,8 @@ pub struct ParsedMessage {
     pub to: Vec<String>,
     pub subject: Option<String>,
     pub message_id: Option<String>,
+    pub in_reply_to: Option<String>,
+    pub references: Vec<String>,
     pub date: Option<String>,
     pub content_type: String,
     pub text_body: String,
@@ -51,6 +53,10 @@ impl ParsedMessage {
             to: all_headers(&headers, "to"),
             subject: first_header(&headers, "subject"),
             message_id: first_header(&headers, "message-id"),
+            in_reply_to: first_header(&headers, "in-reply-to"),
+            references: first_header(&headers, "references")
+                .map(|v| v.split_whitespace().map(str::to_string).collect())
+                .unwrap_or_default(),
             date: first_header(&headers, "date"),
             content_type: first_header(&headers, "content-type")
                 .unwrap_or_else(|| "text/plain; charset=utf-8".into()),

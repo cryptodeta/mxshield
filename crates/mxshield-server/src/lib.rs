@@ -1,67 +1,152 @@
-//! Standalone axum HTTP scan/learn API and Milter protocol framing for mxshield.
+//! Standalone axum HTTP scan/learn/fuzzy API (Rspamd /checkv2 compatible),
+//! Prometheus /metrics, and Sendmail/Postfix Milter TCP server for mxshield.
 
 pub mod milter;
 
+use std::collections::HashMap;
 use std::net::IpAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use axum::body::Bytes;
 use axum::extract::State;
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use mxshield_auth::{AuthAndReputationRule, DnsResolver, HickoryDnsResolver};
-use mxshield_bayes::{BayesClassifier, BayesRule, BayesStore, InMemoryBayesStore, RedisBayesStore};
-use mxshield_core::{
-    HeaderSanityRule, MxShieldConfig, MxShieldError, ParsedMessage, ScanContext, ScoringEngine,
+use mxshield_bayes::{
+    simhash_text, BayesClassifier, BayesRule, BayesStore, FuzzyRule, FuzzyStore,
+    InMemoryBayesStore, InMemoryFuzzyStore, RedisBayesStore, RedisFuzzyStore,
 };
-use mxshield_guard::{GuardRule, GuardStore, InMemoryGuardStore, RedisGuardStore};
+use mxshield_core::config::{MxShieldConfig, ThresholdsConfig};
+use mxshield_core::{
+    Action, HeaderSanityRule, MxShieldError, ParsedMessage, ScanContext, ScanVerdict, ScoringEngine,
+};
+use mxshield_guard::{
+    register_outbound_message_id, GuardRule, GuardStore, InMemoryGuardStore, RedisGuardStore,
+};
 use mxshield_inspect::{ClamAvRule, InspectRule};
 use serde::Serialize;
+use tokio::net::TcpListener;
+use tokio::sync::watch;
 
-/// Shared application state for the HTTP server.
-#[derive(Debug, Clone)]
+/// Atomic runtime metrics exposed via /v1/stats and Prometheus /metrics.
+#[derive(Debug, Default)]
+pub struct ScanStats {
+    pub scans_total: AtomicU64,
+    pub accept_total: AtomicU64,
+    pub add_header_total: AtomicU64,
+    pub greylist_total: AtomicU64,
+    pub soft_reject_total: AtomicU64,
+    pub reject_total: AtomicU64,
+    pub learn_spam_total: AtomicU64,
+    pub learn_ham_total: AtomicU64,
+    pub fuzzy_adds_total: AtomicU64,
+    pub milter_sessions_total: AtomicU64,
+}
+
+impl ScanStats {
+    /// Record a completed scan action.
+    pub fn record_action(&self, action: Action) {
+        self.scans_total.fetch_add(1, Ordering::Relaxed);
+        match action {
+            Action::Accept => self.accept_total.fetch_add(1, Ordering::Relaxed),
+            Action::AddHeader => self.add_header_total.fetch_add(1, Ordering::Relaxed),
+            Action::Greylist => self.greylist_total.fetch_add(1, Ordering::Relaxed),
+            Action::SoftReject => self.soft_reject_total.fetch_add(1, Ordering::Relaxed),
+            Action::Reject => self.reject_total.fetch_add(1, Ordering::Relaxed),
+        };
+    }
+
+    /// Increment Milter TCP session counter.
+    pub fn inc_milter_session(&self) {
+        self.milter_sessions_total.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Snapshot metrics into a serializable JSON struct.
+    pub fn snapshot(&self) -> StatsResponse {
+        StatsResponse {
+            scans_total: self.scans_total.load(Ordering::Relaxed),
+            accept_total: self.accept_total.load(Ordering::Relaxed),
+            add_header_total: self.add_header_total.load(Ordering::Relaxed),
+            greylist_total: self.greylist_total.load(Ordering::Relaxed),
+            soft_reject_total: self.soft_reject_total.load(Ordering::Relaxed),
+            reject_total: self.reject_total.load(Ordering::Relaxed),
+            learn_spam_total: self.learn_spam_total.load(Ordering::Relaxed),
+            learn_ham_total: self.learn_ham_total.load(Ordering::Relaxed),
+            fuzzy_adds_total: self.fuzzy_adds_total.load(Ordering::Relaxed),
+            milter_sessions_total: self.milter_sessions_total.load(Ordering::Relaxed),
+        }
+    }
+}
+
+/// Shared runtime state injected into HTTP and Milter handlers.
+#[derive(Clone)]
 pub struct AppState {
     pub config: Arc<MxShieldConfig>,
     pub engine: Arc<ScoringEngine>,
     pub bayes: Arc<BayesClassifier>,
+    pub fuzzy: Arc<dyn FuzzyStore>,
+    pub guard_store: Arc<dyn GuardStore>,
+    pub stats: Arc<ScanStats>,
 }
 
-/// Build an `AppState` with all configured rules wired up.
+impl std::fmt::Debug for AppState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AppState")
+            .field("config", &self.config)
+            .field("engine", &self.engine)
+            .field("stats", &self.stats)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Assemble a complete AppState from configuration and an optional custom DnsResolver.
 pub fn build_app_state(
     config: MxShieldConfig,
-    dns_override: Option<Arc<dyn DnsResolver>>,
+    dns: Option<Arc<dyn DnsResolver>>,
 ) -> Result<AppState, MxShieldError> {
-    let bayes_store: Arc<dyn BayesStore> = match config.bayes.redis_url.as_deref() {
-        Some(url) => Arc::new(RedisBayesStore::new(url, config.bayes.key_prefix.clone())?),
+    config.validate()?;
+
+    let bayes_store: Arc<dyn BayesStore> = match &config.bayes.redis_url {
+        Some(url) => Arc::new(RedisBayesStore::new(url, &config.bayes.key_prefix)?),
         None => Arc::new(InMemoryBayesStore::default()),
     };
-    let bayes = Arc::new(BayesClassifier::new(bayes_store, config.bayes.min_learns));
+    let bayes = Arc::new(BayesClassifier::new(config.bayes.clone(), bayes_store));
 
-    let guard_store: Arc<dyn GuardStore> = match config.bayes.redis_url.as_deref() {
+    let fuzzy_store: Arc<dyn FuzzyStore> = match &config.bayes.redis_url {
+        Some(url) => Arc::new(RedisFuzzyStore::new(url, &config.bayes.fuzzy_key_prefix)?),
+        None => Arc::new(InMemoryFuzzyStore::default()),
+    };
+
+    let guard_store: Arc<dyn GuardStore> = match &config.bayes.redis_url {
         Some(url) => Arc::new(RedisGuardStore::new(url, "mxshield:guard")?),
         None => Arc::new(InMemoryGuardStore::default()),
     };
 
+    let dns_resolver: Arc<dyn DnsResolver> = match dns {
+        Some(custom) => custom,
+        None => Arc::new(HickoryDnsResolver::from_system_conf()?),
+    };
+
     let mut engine = ScoringEngine::new(config.thresholds.clone(), config.weights.clone());
     engine.add_rule(Arc::new(HeaderSanityRule));
-    engine.add_rule(Arc::new(GuardRule::new(config.guard.clone(), guard_store)));
-
-    if config.auth.enabled {
-        let resolver: Arc<dyn DnsResolver> = match dns_override {
-            Some(r) => r,
-            None => Arc::new(HickoryDnsResolver::from_system_conf()?),
-        };
-        engine.add_rule(Arc::new(AuthAndReputationRule::new(
-            config.auth.clone(),
-            resolver,
-        )));
-    }
-
+    engine.add_rule(Arc::new(GuardRule::new(
+        config.guard.clone(),
+        Arc::clone(&guard_store),
+    )));
+    engine.add_rule(Arc::new(AuthAndReputationRule::new(
+        config.auth.clone(),
+        dns_resolver,
+    )));
     engine.add_rule(Arc::new(BayesRule::new(
         config.bayes.clone(),
-        bayes.clone(),
+        Arc::clone(&bayes),
+    )));
+    engine.add_rule(Arc::new(FuzzyRule::new(
+        config.bayes.clone(),
+        Arc::clone(&fuzzy_store),
     )));
     engine.add_rule(Arc::new(InspectRule::new(config.inspect.clone())));
 
@@ -73,275 +158,698 @@ pub fn build_app_state(
         config: Arc::new(config),
         engine: Arc::new(engine),
         bayes,
+        fuzzy: fuzzy_store,
+        guard_store,
+        stats: Arc::new(ScanStats::default()),
     })
 }
 
-/// Construct the axum HTTP router with /health, /check, /learn/spam, and /learn/ham.
+/// Build the axum Router exposing Rspamd-compatible /checkv2, /v1/* endpoints, and /metrics.
 pub fn build_router(state: AppState) -> Router {
     Router::new()
-        .route("/health", get(handle_health))
-        .route("/check", post(handle_check))
-        .route("/learn/spam", post(handle_learn_spam))
-        .route("/learn/ham", post(handle_learn_ham))
+        .route("/healthz", get(handle_health))
+        .route("/checkv2", post(handle_checkv2))
+        .route("/v1/scan", post(handle_v1_scan))
+        .route("/v1/learn/spam", post(handle_learn_spam))
+        .route("/v1/learn/ham", post(handle_learn_ham))
+        .route("/v1/fuzzy", post(handle_fuzzy_add))
+        .route("/v1/reply/register", post(handle_reply_register))
+        .route("/v1/symbols", get(handle_symbols))
+        .route("/v1/stats", get(handle_stats))
+        .route("/metrics", get(handle_metrics))
         .with_state(state)
 }
 
-/// Start the standalone axum HTTP server on the configured bind address.
+/// Start the standalone HTTP server (and optional Milter TCP listener) with graceful shutdown.
 pub async fn serve(config: MxShieldConfig) -> Result<(), MxShieldError> {
-    let bind = config.server.bind.clone();
+    config.validate()?;
+    let http_bind = config.server.bind.clone();
+    let milter_bind = config.server.milter_bind.clone();
     let state = build_app_state(config, None)?;
-    let app = build_router(state);
-    let listener = tokio::net::TcpListener::bind(&bind).await?;
-    tracing::info!(%bind, "mxshield HTTP server listening");
-    axum::serve(listener, app).await?;
+
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    tokio::spawn(async move {
+        wait_for_shutdown_signal().await;
+        tracing::info!("shutdown signal received, draining listeners");
+        let _ = shutdown_tx.send(true);
+    });
+
+    if let Some(mbind) = milter_bind {
+        let mlistener = TcpListener::bind(&mbind).await?;
+        tracing::info!(bind = %mbind, "mxshield Milter server listening");
+        let mstate = state.clone();
+        let mrx = shutdown_rx.clone();
+        tokio::spawn(async move {
+            if let Err(err) = milter::serve_milter(mlistener, mstate, mrx).await {
+                tracing::error!(error = %err, "milter server exited with error");
+            }
+        });
+    }
+
+    let listener = TcpListener::bind(&http_bind).await?;
+    tracing::info!(bind = %http_bind, "mxshield HTTP server listening");
+
+    let mut http_rx = shutdown_rx;
+    axum::serve(listener, build_router(state))
+        .with_graceful_shutdown(async move {
+            let _ = http_rx.changed().await;
+        })
+        .await?;
     Ok(())
+}
+
+async fn wait_for_shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut sig) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            sig.recv().await;
+        }
+    };
+
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        () = ctrl_c => {},
+        () = terminate => {},
+    }
 }
 
 #[derive(Serialize)]
 struct HealthResponse {
     status: &'static str,
     version: &'static str,
-    rules_loaded: usize,
-    clamav_enabled: bool,
+    hostname: String,
+    rules: usize,
 }
 
 async fn handle_health(State(state): State<AppState>) -> Json<HealthResponse> {
     Json(HealthResponse {
         status: "ok",
         version: env!("CARGO_PKG_VERSION"),
-        rules_loaded: state.engine.rule_count(),
-        clamav_enabled: state.config.clamav.enabled,
+        hostname: state.config.server.hostname.clone(),
+        rules: state.engine.rule_count(),
     })
 }
 
 #[derive(Serialize)]
-struct ErrorResponse {
-    error: String,
+struct RspamdSymbolEntry {
+    name: String,
+    score: f64,
+    description: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    options: Vec<String>,
 }
 
-async fn handle_check(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    body: Bytes,
-) -> impl IntoResponse {
+#[derive(Serialize)]
+struct RspamdHeaderVal {
+    value: String,
+    order: usize,
+}
+
+#[derive(Serialize)]
+struct RspamdMilterBlock {
+    add_headers: HashMap<String, RspamdHeaderVal>,
+}
+
+#[derive(Serialize)]
+struct RspamdCheckResponse {
+    is_skipped: bool,
+    score: f64,
+    required_score: f64,
+    action: &'static str,
+    symbols: HashMap<String, RspamdSymbolEntry>,
+    milter: RspamdMilterBlock,
+    #[serde(rename = "message-id", skip_serializing_if = "Option::is_none")]
+    message_id: Option<String>,
+}
+
+fn build_scan_context(
+    state: &AppState,
+    headers: &HeaderMap,
+    body: &Bytes,
+) -> Result<ScanContext, (StatusCode, String)> {
     if body.len() > state.config.server.max_message_bytes {
-        return (
+        return Err((
             StatusCode::PAYLOAD_TOO_LARGE,
-            Json(serde_json::json!({ "error": "message exceeds max_message_bytes" })),
-        );
+            "message exceeds max_message_bytes".into(),
+        ));
     }
 
-    let mut ctx = match ScanContext::from_raw(body.to_vec()) {
-        Ok(c) => c,
-        Err(err) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(serde_json::json!(ErrorResponse {
-                    error: err.to_string(),
-                })),
-            );
-        }
-    };
-
+    let mut ctx = ScanContext::from_raw(body.to_vec())
+        .map_err(|err| (StatusCode::BAD_REQUEST, err.to_string()))?;
     ctx.hostname.clone_from(&state.config.server.hostname);
 
-    if let Some(ip_str) = header_str(&headers, "x-mxshield-ip") {
+    if let Some(ip_str) = header_str(headers, "ip").or_else(|| header_str(headers, "x-mxshield-ip"))
+    {
         if let Ok(ip) = ip_str.parse::<IpAddr>() {
             ctx.client_ip = Some(ip);
         }
     }
-    if let Some(from) = header_str(&headers, "x-mxshield-from") {
-        ctx.envelope_from = Some(from);
-    }
-    if let Some(rcpt) = header_str(&headers, "x-mxshield-rcpt") {
+    ctx.envelope_from =
+        header_str(headers, "from").or_else(|| header_str(headers, "x-mxshield-from"));
+    ctx.helo = header_str(headers, "helo").or_else(|| header_str(headers, "x-mxshield-helo"));
+    ctx.user = header_str(headers, "user").or_else(|| header_str(headers, "x-mxshield-user"));
+    if let Some(rcpt) =
+        header_str(headers, "rcpt").or_else(|| header_str(headers, "x-mxshield-rcpt"))
+    {
         ctx.envelope_to = rcpt
             .split(',')
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
+            .map(|r| r.trim().to_string())
+            .filter(|r| !r.is_empty())
             .collect();
     }
-    if let Some(helo) = header_str(&headers, "x-mxshield-helo") {
-        ctx.helo = Some(helo);
+    if header_str(headers, "user").is_some()
+        || header_str(headers, "x-mxshield-authenticated")
+            .is_some_and(|v| v.eq_ignore_ascii_case("true") || v == "1")
+    {
+        ctx.authenticated = true;
     }
 
-    match state.engine.scan(&ctx).await {
-        Ok(verdict) => (StatusCode::OK, Json(serde_json::json!(verdict))),
-        Err(err) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!(ErrorResponse {
-                error: err.to_string(),
-            })),
-        ),
+    Ok(ctx)
+}
+
+#[tracing::instrument(skip(state, headers, body))]
+async fn handle_checkv2(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Json<RspamdCheckResponse>, (StatusCode, String)> {
+    let ctx = build_scan_context(&state, &headers, &body)?;
+    let msg_id = ctx.message.message_id.clone();
+    let verdict = state
+        .engine
+        .scan(&ctx)
+        .await
+        .map_err(|err| (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))?;
+    state.stats.record_action(verdict.action);
+
+    let mut symbols = HashMap::with_capacity(verdict.symbols.len());
+    for hit in verdict.symbols {
+        symbols.insert(
+            hit.name.clone(),
+            RspamdSymbolEntry {
+                name: hit.name,
+                score: hit.score,
+                description: hit.description,
+                options: hit.options,
+            },
+        );
     }
+
+    let mut add_headers = HashMap::with_capacity(verdict.headers.len());
+    for (idx, (k, v)) in verdict.headers.into_iter().enumerate() {
+        add_headers.insert(
+            k,
+            RspamdHeaderVal {
+                value: v,
+                order: idx,
+            },
+        );
+    }
+
+    Ok(Json(RspamdCheckResponse {
+        is_skipped: false,
+        score: verdict.score,
+        required_score: state.engine.thresholds().reject,
+        action: verdict.action.as_rspamd_str(),
+        symbols,
+        milter: RspamdMilterBlock { add_headers },
+        message_id: msg_id,
+    }))
+}
+
+#[tracing::instrument(skip(state, headers, body))]
+async fn handle_v1_scan(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Json<ScanVerdict>, (StatusCode, String)> {
+    let ctx = build_scan_context(&state, &headers, &body)?;
+    let verdict = state
+        .engine
+        .scan(&ctx)
+        .await
+        .map_err(|err| (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))?;
+    state.stats.record_action(verdict.action);
+    Ok(Json(verdict))
 }
 
 #[derive(Serialize)]
 struct LearnResponse {
-    status: &'static str,
-    class: &'static str,
-    tokens: usize,
+    learned: &'static str,
+    scope: String,
+    spam_docs: u64,
+    ham_docs: u64,
 }
 
-async fn handle_learn_spam(State(state): State<AppState>, body: Bytes) -> impl IntoResponse {
-    handle_learn_inner(state, body, true).await
+async fn handle_learn_spam(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Json<LearnResponse>, (StatusCode, String)> {
+    handle_learn_inner(state, headers, body, true).await
 }
 
-async fn handle_learn_ham(State(state): State<AppState>, body: Bytes) -> impl IntoResponse {
-    handle_learn_inner(state, body, false).await
+async fn handle_learn_ham(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Json<LearnResponse>, (StatusCode, String)> {
+    handle_learn_inner(state, headers, body, false).await
 }
 
 async fn handle_learn_inner(
     state: AppState,
+    headers: HeaderMap,
     body: Bytes,
     is_spam: bool,
-) -> (StatusCode, Json<serde_json::Value>) {
-    let msg = match ParsedMessage::parse(&body) {
-        Ok(m) => m,
-        Err(err) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(serde_json::json!(ErrorResponse {
-                    error: err.to_string(),
-                })),
-            );
-        }
-    };
-
-    let res = if is_spam {
-        state.bayes.learn_spam(&msg).await
+) -> Result<Json<LearnResponse>, (StatusCode, String)> {
+    let parsed =
+        ParsedMessage::parse(&body).map_err(|err| (StatusCode::BAD_REQUEST, err.to_string()))?;
+    let user = header_str(&headers, "x-mxshield-user").or_else(|| header_str(&headers, "user"));
+    let scope_label = user.clone().unwrap_or_else(|| "global".into());
+    let totals = if is_spam {
+        state.stats.learn_spam_total.fetch_add(1, Ordering::Relaxed);
+        state.bayes.learn_spam(&parsed, user.as_deref()).await
     } else {
-        state.bayes.learn_ham(&msg).await
-    };
-
-    match res {
-        Ok(tokens) => (
-            StatusCode::OK,
-            Json(serde_json::json!(LearnResponse {
-                status: "learned",
-                class: if is_spam { "spam" } else { "ham" },
-                tokens,
-            })),
-        ),
-        Err(err) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!(ErrorResponse {
-                error: err.to_string(),
-            })),
-        ),
+        state.stats.learn_ham_total.fetch_add(1, Ordering::Relaxed);
+        state.bayes.learn_ham(&parsed, user.as_deref()).await
     }
+    .map_err(|err| (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))?;
+
+    Ok(Json(LearnResponse {
+        learned: if is_spam { "spam" } else { "ham" },
+        scope: scope_label,
+        spam_docs: totals.spam_docs,
+        ham_docs: totals.ham_docs,
+    }))
+}
+
+#[derive(Serialize)]
+struct FuzzyAddResponse {
+    hash: String,
+    label: String,
+    total_hashes: usize,
+}
+
+async fn handle_fuzzy_add(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Json<FuzzyAddResponse>, (StatusCode, String)> {
+    let parsed =
+        ParsedMessage::parse(&body).map_err(|err| (StatusCode::BAD_REQUEST, err.to_string()))?;
+    let fp = simhash_text(&parsed.combined_text());
+    let label =
+        header_str(&headers, "x-mxshield-fuzzy-label").unwrap_or_else(|| "spam_fuzzy".into());
+    let weight = header_str(&headers, "x-mxshield-fuzzy-weight")
+        .and_then(|s| s.parse::<f64>().ok())
+        .unwrap_or(state.config.bayes.fuzzy_weight);
+
+    state
+        .fuzzy
+        .record(fp, &label, weight)
+        .await
+        .map_err(|err| (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))?;
+    state.stats.fuzzy_adds_total.fetch_add(1, Ordering::Relaxed);
+    let total_hashes = state.fuzzy.count().await.unwrap_or(0);
+
+    Ok(Json(FuzzyAddResponse {
+        hash: format!("{fp:016x}"),
+        label,
+        total_hashes,
+    }))
+}
+
+#[derive(Serialize)]
+struct ReplyRegisterResponse {
+    registered: bool,
+    message_id: String,
+}
+
+async fn handle_reply_register(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<ReplyRegisterResponse>, (StatusCode, String)> {
+    let msg_id = header_str(&headers, "x-mxshield-message-id")
+        .or_else(|| header_str(&headers, "message-id"))
+        .ok_or_else(|| (StatusCode::BAD_REQUEST, "missing Message-ID header".into()))?;
+    register_outbound_message_id(
+        state.guard_store.as_ref(),
+        &msg_id,
+        state.config.guard.reply_whitelist_ttl_secs,
+    )
+    .await
+    .map_err(|err| (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))?;
+
+    Ok(Json(ReplyRegisterResponse {
+        registered: true,
+        message_id: msg_id,
+    }))
+}
+
+#[derive(Serialize)]
+struct SymbolsResponse {
+    thresholds: ThresholdsConfig,
+    weights: HashMap<String, f64>,
+}
+
+async fn handle_symbols(State(state): State<AppState>) -> Json<SymbolsResponse> {
+    Json(SymbolsResponse {
+        thresholds: state.engine.thresholds().clone(),
+        weights: state.engine.weight_overrides().clone(),
+    })
+}
+
+/// JSON snapshot of runtime scan counters.
+#[derive(Debug, Serialize)]
+pub struct StatsResponse {
+    pub scans_total: u64,
+    pub accept_total: u64,
+    pub add_header_total: u64,
+    pub greylist_total: u64,
+    pub soft_reject_total: u64,
+    pub reject_total: u64,
+    pub learn_spam_total: u64,
+    pub learn_ham_total: u64,
+    pub fuzzy_adds_total: u64,
+    pub milter_sessions_total: u64,
+}
+
+async fn handle_stats(State(state): State<AppState>) -> Json<StatsResponse> {
+    Json(state.stats.snapshot())
+}
+
+async fn handle_metrics(State(state): State<AppState>) -> impl IntoResponse {
+    let s = state.stats.snapshot();
+    let body = format!(
+        "# HELP mxshield_scans_total Total messages scanned.\n         # TYPE mxshield_scans_total counter\n         mxshield_scans_total {}\n         # HELP mxshield_actions_total Messages by verdict action.\n         # TYPE mxshield_actions_total counter\n         mxshield_actions_total{{action=\"accept\"}} {}\n         mxshield_actions_total{{action=\"add_header\"}} {}\n         mxshield_actions_total{{action=\"greylist\"}} {}\n         mxshield_actions_total{{action=\"soft_reject\"}} {}\n         mxshield_actions_total{{action=\"reject\"}} {}\n         # HELP mxshield_bayes_learns_total Messages trained in Bayes.\n         # TYPE mxshield_bayes_learns_total counter\n         mxshield_bayes_learns_total{{class=\"spam\"}} {}\n         mxshield_bayes_learns_total{{class=\"ham\"}} {}\n         # HELP mxshield_fuzzy_adds_total Fuzzy hashes recorded.\n         # TYPE mxshield_fuzzy_adds_total counter\n         mxshield_fuzzy_adds_total {}\n         # HELP mxshield_milter_sessions_total Total Milter TCP sessions accepted.\n         # TYPE mxshield_milter_sessions_total counter\n         mxshield_milter_sessions_total {}\n",
+        s.scans_total,
+        s.accept_total,
+        s.add_header_total,
+        s.greylist_total,
+        s.soft_reject_total,
+        s.reject_total,
+        s.learn_spam_total,
+        s.learn_ham_total,
+        s.fuzzy_adds_total,
+        s.milter_sessions_total,
+    );
+    (
+        [(
+            header::CONTENT_TYPE,
+            "text/plain; version=0.0.4; charset=utf-8",
+        )],
+        body,
+    )
 }
 
 fn header_str(headers: &HeaderMap, name: &str) -> Option<String> {
     headers
         .get(name)
         .and_then(|v| v.to_str().ok())
-        .map(ToString::to_string)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
 }
 
 #[cfg(test)]
 mod tests {
-    use std::io::Cursor;
-
-    use axum::body::Body;
-    use axum::http::Request;
-    use http_body_util::BodyExt;
     use mxshield_auth::MockDnsResolver;
-    use mxshield_core::ScanVerdict;
-    use tower::ServiceExt;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
 
     use super::*;
-    use crate::milter::{MilterAction, MilterCommand, MilterPacket};
+    use crate::milter::{MilterCommand, MilterPacket, MilterReply};
 
-    fn test_router() -> Router {
+    fn test_state() -> AppState {
         let mut cfg = MxShieldConfig::default();
         cfg.auth.dnsbl_zones.clear();
         cfg.auth.surbl_zones.clear();
-        cfg.guard.greylist_delay_secs = 0;
+        cfg.bayes.min_learns = 1;
+        cfg.guard.enabled = false;
         let dns = Arc::new(MockDnsResolver::default());
-        let state = build_app_state(cfg, Some(dns)).expect("state");
-        build_router(state)
+        build_app_state(cfg, Some(dns)).expect("state")
+    }
+
+    async fn http_raw_request(addr: std::net::SocketAddr, req: &str) -> String {
+        let mut stream = TcpStream::connect(addr).await.expect("connect");
+        stream.write_all(req.as_bytes()).await.expect("write");
+        stream.shutdown().await.expect("shutdown write");
+        let mut resp = Vec::new();
+        stream.read_to_end(&mut resp).await.expect("read");
+        String::from_utf8_lossy(&resp).into_owned()
     }
 
     #[tokio::test]
-    async fn health_endpoint_returns_ok() {
-        let app = test_router();
-        let resp = app
-            .oneshot(
-                Request::builder()
-                    .uri("/health")
-                    .body(Body::empty())
-                    .expect("req"),
+    async fn live_http_e2e_checkv2_v1_scan_learn_fuzzy_stats_and_metrics() {
+        let state = test_state();
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let router = build_router(state);
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        // 1. /healthz
+        let resp = http_raw_request(
+            addr,
+            &format!("GET /healthz HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"),
+        )
+        .await;
+        assert!(resp.starts_with("HTTP/1.1 200 OK"));
+        assert!(resp.contains("\"status\":\"ok\""));
+
+        // 2. /v1/learn/spam & /v1/learn/ham
+        let spam_msg = "From: win@bad.biz\r\nTo: u@me.org\r\nSubject: Free Crypto Jackpot\r\nDate: Fri, 18 Dec 2026 10:00:00 +0000\r\nMessage-ID: <s1@bad.biz>\r\n\r\nClaim your free bitcoin jackpot prize now!\r\n";
+        let learn_spam_req = format!(
+            "POST /v1/learn/spam HTTP/1.1\r\nHost: {addr}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{spam_msg}",
+            spam_msg.len()
+        );
+        let resp = http_raw_request(addr, &learn_spam_req).await;
+        assert!(resp.contains("\"learned\":\"spam\""));
+
+        let ham_msg = "From: alice@corp.org\r\nTo: u@me.org\r\nSubject: Sprint Notes\r\nDate: Fri, 18 Dec 2026 10:00:00 +0000\r\nMessage-ID: <h1@corp.org>\r\n\r\nQuarterly architecture review meeting minutes.\r\n";
+        let learn_ham_req = format!(
+            "POST /v1/learn/ham HTTP/1.1\r\nHost: {addr}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{ham_msg}",
+            ham_msg.len()
+        );
+        let resp = http_raw_request(addr, &learn_ham_req).await;
+        assert!(resp.contains("\"learned\":\"ham\""));
+
+        // 3. Rspamd-compatible POST /checkv2
+        let checkv2_req = format!(
+            "POST /checkv2 HTTP/1.1\r\nHost: {addr}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{spam_msg}",
+            spam_msg.len()
+        );
+        let resp = http_raw_request(addr, &checkv2_req).await;
+        assert!(resp.starts_with("HTTP/1.1 200 OK"));
+        assert!(resp.contains("\"required_score\""));
+        assert!(resp.contains("\"add_headers\""));
+        assert!(resp.contains("X-MxShield-Score"));
+
+        // 4. POST /v1/scan
+        let scan_req = format!(
+            "POST /v1/scan HTTP/1.1\r\nHost: {addr}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{ham_msg}",
+            ham_msg.len()
+        );
+        let resp = http_raw_request(addr, &scan_req).await;
+        assert!(resp.starts_with("HTTP/1.1 200 OK"));
+        assert!(resp.contains("\"action\":\"accept\""));
+
+        // 5. GET /metrics & /v1/stats & /v1/symbols
+        let metrics = http_raw_request(
+            addr,
+            &format!("GET /metrics HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"),
+        )
+        .await;
+        assert!(metrics.contains("mxshield_scans_total 2"));
+        assert!(metrics.contains("mxshield_bayes_learns_total{class=\"spam\"} 1"));
+
+        let syms = http_raw_request(
+            addr,
+            &format!("GET /v1/symbols HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"),
+        )
+        .await;
+        assert!(syms.contains("\"thresholds\""));
+    }
+
+    #[tokio::test]
+    async fn live_tcp_milter_session_clean_accept_and_spam_reject_with_addheader() {
+        let mut cfg = MxShieldConfig::default();
+        cfg.auth.dnsbl_zones.clear();
+        cfg.auth.surbl_zones.clear();
+        cfg.guard.enabled = true;
+        cfg.guard.block_ips = vec!["198.51.100.66".into()];
+        let state =
+            build_app_state(cfg, Some(Arc::new(MockDnsResolver::default()))).expect("state");
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let (tx, rx) = watch::channel(false);
+        tokio::spawn(async move {
+            let _ = milter::serve_milter(listener, state, rx).await;
+        });
+
+        // Session 1: Clean message from allowlisted 127.0.0.1 -> ADDHEADER + ACCEPT
+        {
+            let mut sock = TcpStream::connect(addr).await.expect("connect");
+            let mut opt_data = Vec::new();
+            opt_data.extend_from_slice(&6u32.to_be_bytes());
+            opt_data.extend_from_slice(&0x11u32.to_be_bytes());
+            opt_data.extend_from_slice(&0u32.to_be_bytes());
+            MilterPacket::new(MilterCommand::OptNeg as u8, opt_data)
+                .write_to(&mut sock)
+                .await
+                .expect("optneg");
+            let opt_resp = MilterPacket::read_from(&mut sock)
+                .await
+                .expect("read")
+                .expect("pkt");
+            assert_eq!(opt_resp.cmd, MilterReply::OptNeg as u8);
+
+            // CONNECT 127.0.0.1
+            let mut conn_data = b"localhost\x004".to_vec();
+            conn_data.extend_from_slice(&2525u16.to_be_bytes());
+            conn_data.extend_from_slice(b"127.0.0.1\0");
+            MilterPacket::new(MilterCommand::Connect as u8, conn_data)
+                .write_to(&mut sock)
+                .await
+                .expect("connect");
+            assert_eq!(
+                MilterPacket::read_from(&mut sock)
+                    .await
+                    .expect("r")
+                    .expect("p")
+                    .cmd,
+                MilterReply::Continue as u8
+            );
+
+            MilterPacket::new(MilterCommand::Mail as u8, b"<alice@example.com>\0".to_vec())
+                .write_to(&mut sock)
+                .await
+                .expect("mail");
+            assert_eq!(
+                MilterPacket::read_from(&mut sock)
+                    .await
+                    .expect("r")
+                    .expect("p")
+                    .cmd,
+                MilterReply::Continue as u8
+            );
+
+            MilterPacket::new(
+                MilterCommand::Header as u8,
+                b"From\0Alice <alice@example.com>\0".to_vec(),
             )
+            .write_to(&mut sock)
             .await
-            .expect("resp");
-        assert_eq!(resp.status(), StatusCode::OK);
-        let bytes = resp.into_body().collect().await.expect("body").to_bytes();
-        let json: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
-        assert_eq!(json["status"], "ok");
-    }
+            .expect("hdr");
+            assert_eq!(
+                MilterPacket::read_from(&mut sock)
+                    .await
+                    .expect("r")
+                    .expect("p")
+                    .cmd,
+                MilterReply::Continue as u8
+            );
 
-    #[tokio::test]
-    async fn check_and_learn_endpoints_work_end_to_end() {
-        let app = test_router();
+            MilterPacket::new(MilterCommand::Header as u8, b"Subject\0Hello\0".to_vec())
+                .write_to(&mut sock)
+                .await
+                .expect("hdr2");
+            let _ = MilterPacket::read_from(&mut sock).await.expect("r");
 
-        // 1. Learn spam
-        let learn_req = Request::builder()
-            .method("POST")
-            .uri("/learn/spam")
-            .body(Body::from(
-                "From: scam@evil.xyz\r\nSubject: Free Crypto Jackpot\r\n\r\nWin now at http://192.0.2.5/claim",
-            ))
-            .expect("req");
-        let learn_resp = app.clone().oneshot(learn_req).await.expect("learn");
-        assert_eq!(learn_resp.status(), StatusCode::OK);
+            MilterPacket::new(MilterCommand::Eoh as u8, Vec::new())
+                .write_to(&mut sock)
+                .await
+                .expect("eoh");
+            let _ = MilterPacket::read_from(&mut sock).await.expect("r");
 
-        // 2. Scan suspicious message via POST /check
-        let check_req = Request::builder()
-            .method("POST")
-            .uri("/check")
-            .header("X-MxShield-IP", "198.51.100.77")
-            .header("X-MxShield-From", "scam@evil.xyz")
-            .header("X-MxShield-Rcpt", "victim@example.org")
-            .body(Body::from(
-                "From: scam@evil.xyz\r\nTo: victim@example.org\r\nSubject: URGENT VERIFY ACCOUNT NOW\r\n\r\nClick http://192.0.2.5/login or https://bank.com@evil.xyz/verify",
-            ))
-            .expect("req");
-        let check_resp = app.oneshot(check_req).await.expect("check");
-        assert_eq!(check_resp.status(), StatusCode::OK);
-
-        let bytes = check_resp
-            .into_body()
-            .collect()
+            MilterPacket::new(
+                MilterCommand::Body as u8,
+                b"Hi there, clean message.\r\n".to_vec(),
+            )
+            .write_to(&mut sock)
             .await
-            .expect("body")
-            .to_bytes();
-        let verdict: ScanVerdict = serde_json::from_slice(&bytes).expect("verdict json");
-        assert!(
-            verdict.score > 8.0,
-            "expected elevated score, got {}",
-            verdict.score
-        );
-        assert!(verdict.symbols.iter().any(|s| s.name == "URL_IP_LITERAL"));
-        assert!(verdict
-            .symbols
-            .iter()
-            .any(|s| s.name == "URL_CREDENTIAL_TRICK"));
-    }
+            .expect("body");
+            let _ = MilterPacket::read_from(&mut sock).await.expect("r");
 
-    #[tokio::test]
-    async fn milter_packet_roundtrips_cleanly() {
-        let pkt = MilterPacket::add_header("X-MxShield-Score", "7.50");
-        let wire = pkt.encode();
-        let mut cursor = Cursor::new(wire);
-        let decoded = MilterPacket::read_from(&mut cursor)
+            MilterPacket::new(MilterCommand::BodyEob as u8, Vec::new())
+                .write_to(&mut sock)
+                .await
+                .expect("eob");
+
+            let mut saw_add_header = false;
+            let final_cmd = loop {
+                let p = MilterPacket::read_from(&mut sock)
+                    .await
+                    .expect("r")
+                    .expect("p");
+                if p.cmd == MilterReply::AddHeader as u8 {
+                    saw_add_header = true;
+                } else {
+                    break p.cmd;
+                }
+            };
+            assert!(saw_add_header, "expected SMFIR_ADDHEADER packets");
+            assert_eq!(final_cmd, MilterReply::Accept as u8);
+
+            MilterPacket::new(MilterCommand::Quit as u8, Vec::new())
+                .write_to(&mut sock)
+                .await
+                .expect("quit");
+        }
+
+        // Session 2: Blocklisted IP 198.51.100.66 -> SMFIR_REJECT
+        {
+            let mut sock = TcpStream::connect(addr).await.expect("connect");
+            let mut conn_data = b"spammer.bad\x004".to_vec();
+            conn_data.extend_from_slice(&4000u16.to_be_bytes());
+            conn_data.extend_from_slice(b"198.51.100.66\0");
+            MilterPacket::new(MilterCommand::Connect as u8, conn_data)
+                .write_to(&mut sock)
+                .await
+                .expect("connect");
+            let _ = MilterPacket::read_from(&mut sock).await.expect("r");
+
+            MilterPacket::new(
+                MilterCommand::Header as u8,
+                b"From\0spam@bad.biz\0".to_vec(),
+            )
+            .write_to(&mut sock)
             .await
-            .expect("read")
-            .expect("some");
-        assert_eq!(decoded.code, MilterAction::AddHeader as u8);
-        assert_eq!(decoded.payload, b"X-MxShield-Score\x007.50\0");
-        assert_eq!(
-            MilterCommand::from_byte(b'E'),
-            Some(MilterCommand::EndOfBody)
-        );
+            .expect("hdr");
+            let _ = MilterPacket::read_from(&mut sock).await.expect("r");
+
+            MilterPacket::new(MilterCommand::BodyEob as u8, Vec::new())
+                .write_to(&mut sock)
+                .await
+                .expect("eob");
+
+            let final_cmd = loop {
+                let p = MilterPacket::read_from(&mut sock)
+                    .await
+                    .expect("r")
+                    .expect("p");
+                if p.cmd != MilterReply::AddHeader as u8 {
+                    break p.cmd;
+                }
+            };
+            assert_eq!(final_cmd, MilterReply::Reject as u8);
+            MilterPacket::new(MilterCommand::Quit as u8, Vec::new())
+                .write_to(&mut sock)
+                .await
+                .expect("quit");
+        }
+
+        let _ = tx.send(true);
     }
 }

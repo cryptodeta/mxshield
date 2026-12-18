@@ -48,11 +48,12 @@ impl MxShieldConfig {
     }
 }
 
-/// HTTP server and daemon settings.
+/// HTTP server, Milter listener, and daemon settings.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ServerConfig {
     pub bind: String,
+    pub milter_bind: Option<String>,
     pub hostname: String,
     pub max_message_bytes: usize,
 }
@@ -61,6 +62,7 @@ impl Default for ServerConfig {
     fn default() -> Self {
         Self {
             bind: "127.0.0.1:11333".into(),
+            milter_bind: None,
             hostname: "mxshield.local".into(),
             max_message_bytes: 25 * 1024 * 1024,
         }
@@ -88,7 +90,7 @@ impl Default for ThresholdsConfig {
     }
 }
 
-/// Statistical Bayesian classifier settings.
+/// Statistical Bayesian classifier and `SimHash` fuzzy hashing settings.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct BayesConfig {
@@ -98,6 +100,10 @@ pub struct BayesConfig {
     pub ham_weight: f64,
     pub redis_url: Option<String>,
     pub key_prefix: String,
+    pub fuzzy_enabled: bool,
+    pub fuzzy_max_distance: u32,
+    pub fuzzy_weight: f64,
+    pub fuzzy_key_prefix: String,
 }
 
 impl Default for BayesConfig {
@@ -109,11 +115,15 @@ impl Default for BayesConfig {
             ham_weight: -3.0,
             redis_url: None,
             key_prefix: "mxshield:bayes".into(),
+            fuzzy_enabled: true,
+            fuzzy_max_distance: 8,
+            fuzzy_weight: 6.0,
+            fuzzy_key_prefix: "mxshield:fuzzy".into(),
         }
     }
 }
 
-/// Email authentication (SPF/DKIM/DMARC/ARC) and DNSBL settings.
+/// Email authentication (SPF/DKIM/DMARC/ARC) and DNSBL/URIBL settings.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AuthConfig {
@@ -123,7 +133,10 @@ pub struct AuthConfig {
     pub check_dmarc: bool,
     pub check_arc: bool,
     pub dnsbl_zones: Vec<String>,
+    pub dnsbl_weights: HashMap<String, f64>,
     pub surbl_zones: Vec<String>,
+    pub uribl_weights: HashMap<String, f64>,
+    pub dmarc_emit_rua_events: bool,
 }
 
 impl Default for AuthConfig {
@@ -135,39 +148,42 @@ impl Default for AuthConfig {
             check_dmarc: true,
             check_arc: true,
             dnsbl_zones: vec!["zen.spamhaus.org".into(), "bl.spamcop.net".into()],
+            dnsbl_weights: HashMap::new(),
             surbl_zones: vec!["multi.surbl.org".into()],
+            uribl_weights: HashMap::new(),
+            dmarc_emit_rua_events: true,
         }
     }
 }
 
-/// Attachment, OOXML/OLE2 macro, and URL phishing inspection settings.
+/// Attachment, OOXML/OLE2 macro, PDF, and URL phishing inspection settings.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct InspectConfig {
     pub enabled: bool,
-    pub check_magic_mismatch: bool,
-    pub check_ooxml_macros: bool,
-    pub check_ole2_macros: bool,
-    pub check_phishing_urls: bool,
     pub max_archive_entries: usize,
     pub max_compression_ratio: f64,
+    pub max_uncompressed_bytes: u64,
+    pub reject_encrypted_archives: bool,
+    pub check_phishing_urls: bool,
+    pub check_pdf: bool,
 }
 
 impl Default for InspectConfig {
     fn default() -> Self {
         Self {
             enabled: true,
-            check_magic_mismatch: true,
-            check_ooxml_macros: true,
-            check_ole2_macros: true,
-            check_phishing_urls: true,
-            max_archive_entries: 1000,
+            max_archive_entries: 500,
             max_compression_ratio: 100.0,
+            max_uncompressed_bytes: 50 * 1024 * 1024,
+            reject_encrypted_archives: true,
+            check_phishing_urls: true,
+            check_pdf: true,
         }
     }
 }
 
-/// Optional `ClamAV` (clamd) TCP scanner settings.
+/// Optional `ClamAV` clamd TCP INSTREAM scanning settings.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ClamAvConfig {
@@ -186,15 +202,21 @@ impl Default for ClamAvConfig {
     }
 }
 
-/// Greylisting, rate limiting, and allow/block list settings.
+/// Greylisting, sliding-window rate limiting, reply-chain whitelisting, and allow/block list settings.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct GuardConfig {
     pub enabled: bool,
     pub greylist_delay_secs: u64,
     pub greylist_expiry_secs: u64,
+    pub greylist_auto_whitelist_after: u64,
     pub rate_limit_capacity: f64,
     pub rate_limit_refill_per_sec: f64,
+    pub rate_limit_window_secs: u64,
+    pub rate_limit_max_requests: u64,
+    pub reply_whitelist_ttl_secs: u64,
+    pub ip_prefix_v4: u8,
+    pub ip_prefix_v6: u8,
     pub allow_ips: Vec<String>,
     pub allow_domains: Vec<String>,
     pub block_ips: Vec<String>,
@@ -207,8 +229,14 @@ impl Default for GuardConfig {
             enabled: true,
             greylist_delay_secs: 300,
             greylist_expiry_secs: 86_400,
+            greylist_auto_whitelist_after: 3,
             rate_limit_capacity: 30.0,
             rate_limit_refill_per_sec: 0.5,
+            rate_limit_window_secs: 60,
+            rate_limit_max_requests: 60,
+            reply_whitelist_ttl_secs: 30 * 86_400,
+            ip_prefix_v4: 24,
+            ip_prefix_v6: 48,
             allow_ips: vec!["127.0.0.1".into(), "::1".into()],
             allow_domains: Vec::new(),
             block_ips: Vec::new(),

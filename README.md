@@ -148,3 +148,28 @@ cargo run -p mxshield-cli -- learn ham legit.eml
 ## License
 
 Dual-licensed under **MIT** or **Apache-2.0**. See [LICENSE](LICENSE).
+
+
+---
+
+## Phase 2 Production Capabilities
+
+- **Email Authentication (`mxshield-auth`)**:
+  - Full RFC 7208 recursive **SPF** evaluator (`v=spf1`, `a`, `mx`, `ip4`, `ip6`, `include`, `exists`, `ptr`, `redirect`, `all`, strict 10-DNS-lookup and 2-void-lookup limits, macro expansion).
+  - Real cryptographic **DKIM** (RFC 6376 / 8301 / 8463) verification & signing for **RSA-SHA256** and **Ed25519-SHA256**, `relaxed` and `simple` header/body canonicalization, `l=` length limits, `t=`/`x=` timestamps, and DNS `<selector>._domainkey.<domain>` lookup.
+  - Full **DMARC** (RFC 7489) evaluator with organizational domain fallback, strict & relaxed SPF/DKIM alignment, `p=`/`sp=`/`pct=` policies, and structured RUA aggregate report event emission.
+  - Real **ARC** (RFC 8617) chain parser & cryptographic verifier (`ARC-Seal`, `ARC-Message-Signature`, `ARC-Authentication-Results`).
+  - Parallel IPv4 reverse-octet & IPv6 reverse-nibble **DNSBL** and extracted-URL **URIBL** checks with configurable weights and per-query DNS timeouts.
+- **Statistical Bayes & Fuzzy Hashing (`mxshield-bayes`)**:
+  - Multi-token (unigrams, bigrams, header-scoped tokens) **Robinson-Fisher chi-square** classifier with global and per-user scopes on both `InMemoryBayesStore` and Valkey/Redis `RedisBayesStore`.
+  - 64-bit **SimHash** shingling fuzzy body hashing (`InMemoryFuzzyStore` + `RedisFuzzyStore`) for near-duplicate spam detection.
+- **Deep Attachment, Macro, PDF & ClamAV Inspection (`mxshield-inspect`)**:
+  - Bounded ZIP / OOXML archive traversal detecting `vbaProject.bin`, external XML relationships (`TargetMode="External"`), DDE/formula injection, encrypted zips, zip bombs (entry count, ratio, and uncompressed size caps), double extensions, and MIME/magic-byte mismatches.
+  - Native Rust **OLE2 CFBF** binary parser reading the 512-byte header, FAT, and UTF-16LE directory entries to detect VBA macro storages and suspicious macro payloads.
+  - **PDF** dictionary and bounded `FlateDecode` stream scanner detecting `/JavaScript`, `/JS`, `/OpenAction`, `/AA`, `/Launch`, `/EmbeddedFile`, and `/URI`.
+  - Optional async **ClamAV** `clamd` TCP `INSTREAM` client with timeout.
+- **Valkey/Redis Guard (`mxshield-guard`)**:
+  - IP-prefix triplet greylisting with auto-whitelisting, per-IP/per-sender sliding-window rate limiting (Redis Sorted Sets + in-memory), and outbound reply-chain whitelisting (`In-Reply-To` / `References`).
+- **Milter TCP Server & Rspamd-Compatible HTTP API (`mxshield-server`)**:
+  - Real Sendmail/Postfix **Milter v6** binary wire protocol TCP server (`OPTNEG`, `CONNECT`, `HELO`, `MAIL`, `RCPT`, `HEADER`, `EOH`, `BODY`, `BODYEOB` -> `ADDHEADER`/`ACCEPT`/`TEMPFAIL`/`REJECT`).
+  - Rspamd-compatible `POST /checkv2` alongside `/v1/scan`, `/v1/learn/spam`, `/v1/learn/ham`, `/v1/fuzzy`, `/v1/reply/register`, `/v1/symbols`, `/v1/stats`, `/healthz`, and Prometheus `/metrics`, with graceful shutdown via `tokio::signal`.

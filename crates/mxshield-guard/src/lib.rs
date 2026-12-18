@@ -1,70 +1,137 @@
-//! Greylisting, token-bucket rate limiting, and dynamic allow/block lists.
+//! Greylisting (with IP-prefix triplets and auto-whitelisting), sliding-window
+//! rate limiting, outbound reply-chain whitelisting, and allow/block lists for mxshield.
 
 pub mod store;
 
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use mxshield_core::config::GuardConfig;
+use mxshield_core::mime::extract_email_domain;
 use mxshield_core::{MxShieldError, Rule, ScanContext, SymbolHit};
+use serde::{Deserialize, Serialize};
 
-pub use store::{BucketState, GuardStore, InMemoryGuardStore, RedisGuardStore};
+pub use store::{GuardStore, InMemoryGuardStore, RedisGuardStore};
 
-/// Result of evaluating a greylisting triplet.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Outcome of a greylisting check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum GreylistDecision {
-    /// First time seen or delay window not yet elapsed -> defer (4xx).
+    /// Triplet has not waited long enough; temporarily defer (4xx).
     Defer,
-    /// Triplet has aged past the configured delay -> allow through.
+    /// Triplet passed the delay window or is auto-whitelisted.
     Pass,
 }
 
-/// Evaluate greylist status for (`client_ip`, sender, recipient) at a given timestamp.
+/// Mask an IP address to its configured IPv4/IPv6 network prefix (e.g. /24 or /48).
+pub fn ip_prefix(ip: IpAddr, v4_bits: u8, v6_bits: u8) -> String {
+    match ip {
+        IpAddr::V4(v4) => {
+            let bits = v4_bits.min(32);
+            let mask = if bits == 0 {
+                0
+            } else {
+                u32::MAX.checked_shl(u32::from(32 - bits)).unwrap_or(0)
+            };
+            let net = Ipv4Addr::from(u32::from(v4) & mask);
+            format!("{net}/{bits}")
+        }
+        IpAddr::V6(v6) => {
+            let bits = v6_bits.min(128);
+            let mask = if bits == 0 {
+                0
+            } else {
+                u128::MAX.checked_shl(u32::from(128 - bits)).unwrap_or(0)
+            };
+            let net = Ipv6Addr::from(u128::from(v6) & mask);
+            format!("{net}/{bits}")
+        }
+    }
+}
+
+/// Normalize an RFC 5322 Message-ID by stripping surrounding angle brackets and whitespace.
+pub fn normalize_message_id(raw: &str) -> String {
+    raw.trim()
+        .trim_start_matches('<')
+        .trim_end_matches('>')
+        .trim()
+        .to_ascii_lowercase()
+}
+
+/// Evaluate greylisting at a specific unix timestamp with auto-whitelist support.
 pub async fn check_greylist_at(
     store: &dyn GuardStore,
     ip: IpAddr,
     sender: &str,
     recipient: &str,
     now_secs: u64,
-    delay_secs: u64,
-    expiry_secs: u64,
+    config: &GuardConfig,
 ) -> Result<GreylistDecision, MxShieldError> {
-    let ip_prefix = match ip {
-        IpAddr::V4(v4) => {
-            let [a, b, c, _] = v4.octets();
-            format!("{a}.{b}.{c}.0/24")
-        }
-        IpAddr::V6(v6) => format!("{v6}"),
-    };
-    let key = format!(
-        "{}|{}|{}",
-        ip_prefix,
-        sender.to_ascii_lowercase(),
-        recipient.to_ascii_lowercase()
-    );
+    let prefix = ip_prefix(ip, config.ip_prefix_v4, config.ip_prefix_v6);
+    let sender_lc = sender.trim().to_ascii_lowercase();
+    let rcpt_lc = recipient.trim().to_ascii_lowercase();
+    let sender_dom = extract_email_domain(&sender_lc).unwrap_or_else(|| sender_lc.clone());
+    let awl_key = format!("{prefix}|{sender_dom}");
+
+    // Auto-whitelist check
+    if config.greylist_auto_whitelist_after > 0
+        && store.get_greylist_passes(&awl_key).await? >= config.greylist_auto_whitelist_after
+    {
+        return Ok(GreylistDecision::Pass);
+    }
+
+    let triplet = format!("{prefix}|{sender_lc}|{rcpt_lc}");
     let first_seen = store
-        .get_or_insert_greylist(&key, now_secs, expiry_secs)
+        .touch_greylist(&triplet, now_secs, config.greylist_expiry_secs)
         .await?;
-    if now_secs.saturating_sub(first_seen) >= delay_secs {
+
+    if now_secs.saturating_sub(first_seen) >= config.greylist_delay_secs {
+        let _ = store
+            .increment_greylist_passes(&awl_key, config.greylist_expiry_secs * 7)
+            .await;
         Ok(GreylistDecision::Pass)
     } else {
         Ok(GreylistDecision::Defer)
     }
 }
 
-/// Evaluate per-key token-bucket rate limit at a given timestamp.
-pub async fn check_rate_limit_at(
+/// Register an outbound Message-ID so replies referencing it are automatically whitelisted.
+pub async fn register_outbound_message_id(
     store: &dyn GuardStore,
-    key: &str,
-    now_secs: u64,
-    capacity: f64,
-    refill_per_sec: f64,
+    message_id: &str,
+    ttl_secs: u64,
+) -> Result<(), MxShieldError> {
+    let norm = normalize_message_id(message_id);
+    if !norm.is_empty() {
+        store
+            .record_outbound_message_id(&norm, current_unix_secs(), ttl_secs)
+            .await?;
+    }
+    Ok(())
+}
+
+/// Check if In-Reply-To or References match any known outbound Message-ID.
+pub async fn is_reply_whitelisted(
+    store: &dyn GuardStore,
+    in_reply_to: Option<&str>,
+    references: &[String],
 ) -> Result<bool, MxShieldError> {
-    store
-        .consume_rate_token(key, now_secs, capacity, refill_per_sec)
-        .await
+    let now = current_unix_secs();
+    if let Some(irt) = in_reply_to {
+        let norm = normalize_message_id(irt);
+        if !norm.is_empty() && store.is_known_outbound_message_id(&norm, now).await? {
+            return Ok(true);
+        }
+    }
+    for r in references {
+        let norm = normalize_message_id(r);
+        if !norm.is_empty() && store.is_known_outbound_message_id(&norm, now).await? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn current_unix_secs() -> u64 {
@@ -73,7 +140,8 @@ fn current_unix_secs() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
-/// `ScoringEngine` Rule combining allow/block lists, rate limiting, and greylisting.
+/// ScoringEngine Rule combining allow/block lists, reply-chain whitelisting,
+/// sliding-window rate limiting, and greylisting.
 pub struct GuardRule {
     config: GuardConfig,
     store: Arc<dyn GuardStore>,
@@ -88,9 +156,14 @@ impl std::fmt::Debug for GuardRule {
 }
 
 impl GuardRule {
-    /// Construct a new `GuardRule` with the provided configuration and state store.
+    /// Construct a new GuardRule with the provided configuration and state store.
     pub fn new(config: GuardConfig, store: Arc<dyn GuardStore>) -> Self {
         Self { config, store }
+    }
+
+    /// Borrow the underlying GuardStore.
+    pub fn store(&self) -> &Arc<dyn GuardStore> {
+        &self.store
     }
 
     fn is_ip_listed(list: &[String], ip: IpAddr) -> bool {
@@ -111,20 +184,20 @@ impl Rule for GuardRule {
         "guard"
     }
 
+    #[tracing::instrument(skip(self, ctx), fields(client_ip = ?ctx.client_ip))]
     async fn evaluate(&self, ctx: &ScanContext) -> Result<Vec<SymbolHit>, MxShieldError> {
         if !self.config.enabled {
             return Ok(Vec::new());
         }
 
-        // 1. Dynamic allowlist (IP or sender domain)
+        // 1. Dynamic allowlist
         if let Some(ip) = ctx.client_ip {
             if Self::is_ip_listed(&self.config.allow_ips, ip) {
                 return Ok(vec![SymbolHit::new(
                     "GUARD_ALLOWLIST",
                     -10.0,
-                    "Client IP matched allowlist",
-                )
-                .with_option(ip.to_string())]);
+                    format!("Client IP {ip} is on allowlist"),
+                )]);
             }
         }
         if let Some(dom) = ctx.sender_domain() {
@@ -132,21 +205,19 @@ impl Rule for GuardRule {
                 return Ok(vec![SymbolHit::new(
                     "GUARD_ALLOWLIST",
                     -10.0,
-                    "Sender domain matched allowlist",
-                )
-                .with_option(dom)]);
+                    format!("Sender domain {dom} is on allowlist"),
+                )]);
             }
         }
 
-        // 2. Dynamic blocklist (IP or sender domain)
+        // 2. Dynamic blocklist
         if let Some(ip) = ctx.client_ip {
             if Self::is_ip_listed(&self.config.block_ips, ip) {
                 return Ok(vec![SymbolHit::new(
                     "GUARD_BLOCKLIST",
                     20.0,
-                    "Client IP matched blocklist",
-                )
-                .with_option(ip.to_string())]);
+                    format!("Client IP {ip} is on blocklist"),
+                )]);
             }
         }
         if let Some(dom) = ctx.sender_domain() {
@@ -154,63 +225,83 @@ impl Rule for GuardRule {
                 return Ok(vec![SymbolHit::new(
                     "GUARD_BLOCKLIST",
                     20.0,
-                    "Sender domain matched blocklist",
-                )
-                .with_option(dom)]);
+                    format!("Sender domain {dom} is on blocklist"),
+                )]);
             }
         }
 
-        let now = current_unix_secs();
         let mut hits = Vec::new();
+        let now = current_unix_secs();
 
-        // 3. Per-IP token-bucket rate limiting
+        // 3. Outbound reply-chain whitelisting
+        let reply_whitelisted = is_reply_whitelisted(
+            self.store.as_ref(),
+            ctx.message.in_reply_to.as_deref(),
+            &ctx.message.references,
+        )
+        .await?;
+        if reply_whitelisted {
+            hits.push(SymbolHit::new(
+                "REPLY_WHITELIST",
+                -4.0,
+                "Message is a reply to a previously sent outbound Message-ID",
+            ));
+        }
+
+        // 4. Sliding-window rate limiting (per-IP and per-sender)
         if let Some(ip) = ctx.client_ip {
-            let allowed = check_rate_limit_at(
-                self.store.as_ref(),
-                &format!("ip:{ip}"),
-                now,
-                self.config.rate_limit_capacity,
-                self.config.rate_limit_refill_per_sec,
-            )
-            .await?;
+            let allowed = self
+                .store
+                .check_sliding_window(
+                    &format!("ip:{ip}"),
+                    now,
+                    self.config.rate_limit_window_secs,
+                    self.config.rate_limit_max_requests,
+                )
+                .await?;
             if !allowed {
-                hits.push(
-                    SymbolHit::new(
-                        "GUARD_RATE_LIMITED",
-                        8.0,
-                        "Client IP exceeded token-bucket rate limit",
-                    )
-                    .with_option(ip.to_string()),
-                );
+                hits.push(SymbolHit::new(
+                    "GUARD_RATE_LIMITED",
+                    8.0,
+                    format!("Client IP {ip} exceeded sliding-window rate limit"),
+                ));
+            }
+        }
+        if let Some(sender) = ctx.envelope_from.as_deref() {
+            let allowed = self
+                .store
+                .check_sliding_window(
+                    &format!("sender:{}", sender.to_ascii_lowercase()),
+                    now,
+                    self.config.rate_limit_window_secs,
+                    self.config.rate_limit_max_requests,
+                )
+                .await?;
+            if !allowed {
+                hits.push(SymbolHit::new(
+                    "GUARD_RATE_LIMITED",
+                    8.0,
+                    format!("Sender {sender} exceeded sliding-window rate limit"),
+                ));
             }
         }
 
-        // 4. Greylisting for unauthenticated external senders
-        if !ctx.authenticated && self.config.greylist_delay_secs > 0 {
+        // 5. Greylisting (skipped for authenticated or reply-whitelisted mail)
+        if !ctx.authenticated && !reply_whitelisted {
             if let (Some(ip), Some(sender), Some(rcpt)) = (
                 ctx.client_ip,
                 ctx.envelope_from.as_deref(),
                 ctx.envelope_to.first().map(String::as_str),
             ) {
-                let decision = check_greylist_at(
-                    self.store.as_ref(),
-                    ip,
-                    sender,
-                    rcpt,
-                    now,
-                    self.config.greylist_delay_secs,
-                    self.config.greylist_expiry_secs,
-                )
-                .await?;
-                if decision == GreylistDecision::Defer {
-                    hits.push(
-                        SymbolHit::new(
-                            "GUARD_GREYLIST_DEFER",
-                            0.0,
-                            "Unknown sender triplet deferred by greylisting",
-                        )
-                        .with_option(format!("{ip} {sender} -> {rcpt}")),
-                    );
+                match check_greylist_at(self.store.as_ref(), ip, sender, rcpt, now, &self.config)
+                    .await?
+                {
+                    GreylistDecision::Defer => hits.push(SymbolHit::new(
+                        "GUARD_GREYLIST_DEFER",
+                        2.5,
+                        "Unknown (ip_prefix, sender, recipient) triplet deferred by greylisting",
+                    )),
+                    GreylistDecision::Pass => {}
                 }
             }
         }
@@ -221,71 +312,108 @@ impl Rule for GuardRule {
 
 #[cfg(test)]
 mod tests {
-    use std::net::Ipv4Addr;
+    use std::net::{IpAddr, Ipv4Addr};
 
     use super::*;
 
     #[tokio::test]
-    async fn greylist_defers_first_attempt_and_passes_after_delay() {
+    async fn greylist_triplet_defers_passes_and_auto_whitelists() {
         let store = InMemoryGuardStore::default();
-        let ip = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 12));
-
-        let d1 = check_greylist_at(&store, ip, "a@foo.test", "b@bar.test", 1000, 300, 3600)
-            .await
-            .expect("d1");
-        assert_eq!(d1, GreylistDecision::Defer);
-
-        let d2 = check_greylist_at(&store, ip, "a@foo.test", "b@bar.test", 1100, 300, 3600)
-            .await
-            .expect("d2");
-        assert_eq!(d2, GreylistDecision::Defer);
-
-        let d3 = check_greylist_at(&store, ip, "a@foo.test", "b@bar.test", 1301, 300, 3600)
-            .await
-            .expect("d3");
-        assert_eq!(d3, GreylistDecision::Pass);
-    }
-
-    #[tokio::test]
-    async fn token_bucket_enforces_capacity_and_refills() {
-        let store = InMemoryGuardStore::default();
-        assert!(check_rate_limit_at(&store, "ip:1.2.3.4", 100, 2.0, 0.5)
-            .await
-            .expect("t1"));
-        assert!(check_rate_limit_at(&store, "ip:1.2.3.4", 100, 2.0, 0.5)
-            .await
-            .expect("t2"));
-        assert!(!check_rate_limit_at(&store, "ip:1.2.3.4", 100, 2.0, 0.5)
-            .await
-            .expect("t3 blocked"));
-        // After 2 seconds at 0.5/s -> +1 token refilled
-        assert!(check_rate_limit_at(&store, "ip:1.2.3.4", 102, 2.0, 0.5)
-            .await
-            .expect("t4 refilled"));
-    }
-
-    #[tokio::test]
-    async fn guard_rule_respects_allowlist_and_blocklist() {
-        let store = Arc::new(InMemoryGuardStore::default());
         let cfg = GuardConfig {
-            allow_domains: vec!["trusted.org".into()],
-            block_ips: vec!["203.0.113.99".into()],
+            greylist_delay_secs: 300,
+            greylist_auto_whitelist_after: 2,
             ..GuardConfig::default()
         };
-        let rule = GuardRule::new(cfg, store);
+        let ip1 = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10));
+        let ip2_same_24 = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 99));
 
-        let mut allowed_ctx =
-            ScanContext::from_raw(b"From: hi@trusted.org\r\nSubject: Hi\r\n\r\nOk".to_vec())
-                .expect("parse");
-        allowed_ctx.envelope_from = Some("hi@trusted.org".into());
-        let hits = rule.evaluate(&allowed_ctx).await.expect("eval");
-        assert!(hits.iter().any(|h| h.name == "GUARD_ALLOWLIST"));
+        assert_eq!(
+            check_greylist_at(&store, ip1, "a@partner.org", "u1@me.org", 1000, &cfg)
+                .await
+                .expect("gl"),
+            GreylistDecision::Defer
+        );
+        // Same /24 after delay passes (pass #1)
+        assert_eq!(
+            check_greylist_at(
+                &store,
+                ip2_same_24,
+                "a@partner.org",
+                "u1@me.org",
+                1301,
+                &cfg
+            )
+            .await
+            .expect("gl"),
+            GreylistDecision::Pass
+        );
+        // Second recipient passes after delay (pass #2 -> auto-whitelists /24 + partner.org)
+        assert_eq!(
+            check_greylist_at(&store, ip1, "b@partner.org", "u2@me.org", 2000, &cfg)
+                .await
+                .expect("gl"),
+            GreylistDecision::Defer
+        );
+        assert_eq!(
+            check_greylist_at(&store, ip1, "b@partner.org", "u2@me.org", 2305, &cfg)
+                .await
+                .expect("gl"),
+            GreylistDecision::Pass
+        );
+        // Brand-new recipient from same /24 + partner.org passes immediately via AWL!
+        assert_eq!(
+            check_greylist_at(
+                &store,
+                ip2_same_24,
+                "c@partner.org",
+                "u3@me.org",
+                3000,
+                &cfg
+            )
+            .await
+            .expect("gl"),
+            GreylistDecision::Pass
+        );
+    }
 
-        let mut blocked_ctx =
-            ScanContext::from_raw(b"From: bad@spam.test\r\nSubject: Spam\r\n\r\nBuy".to_vec())
-                .expect("parse");
-        blocked_ctx.client_ip = Some(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 99)));
-        let hits = rule.evaluate(&blocked_ctx).await.expect("eval");
-        assert!(hits.iter().any(|h| h.name == "GUARD_BLOCKLIST"));
+    #[tokio::test]
+    async fn sliding_window_rate_limiter_enforces_and_recovers() {
+        let store = InMemoryGuardStore::default();
+        assert!(store
+            .check_sliding_window("ip:1.2.3.4", 100, 60, 2)
+            .await
+            .expect("rl"));
+        assert!(store
+            .check_sliding_window("ip:1.2.3.4", 110, 60, 2)
+            .await
+            .expect("rl"));
+        assert!(!store
+            .check_sliding_window("ip:1.2.3.4", 120, 60, 2)
+            .await
+            .expect("rl"));
+        // After window expires
+        assert!(store
+            .check_sliding_window("ip:1.2.3.4", 170, 60, 2)
+            .await
+            .expect("rl"));
+    }
+
+    #[tokio::test]
+    async fn outbound_reply_chain_whitelists_incoming_reply() {
+        let store = Arc::new(InMemoryGuardStore::default());
+        register_outbound_message_id(store.as_ref(), "<out-123@me.org>", 3600)
+            .await
+            .expect("reg");
+
+        let raw = b"From: partner@ext.org\r\nTo: me@me.org\r\nIn-Reply-To: <out-123@me.org>\r\nSubject: Re: Quote\r\n\r\nThanks!\r\n";
+        let mut ctx = ScanContext::from_raw(raw.to_vec()).expect("parse");
+        ctx.client_ip = Some(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 55)));
+        ctx.envelope_from = Some("partner@ext.org".into());
+        ctx.envelope_to = vec!["me@me.org".into()];
+
+        let rule = GuardRule::new(GuardConfig::default(), store);
+        let hits = rule.evaluate(&ctx).await.expect("eval");
+        assert!(hits.iter().any(|h| h.name == "REPLY_WHITELIST"));
+        assert!(!hits.iter().any(|h| h.name == "GUARD_GREYLIST_DEFER"));
     }
 }
