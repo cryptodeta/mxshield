@@ -18,6 +18,8 @@ license = "MIT OR Apache-2.0"
 authors = ["Foisal Islam <foisalislambd@users.noreply.github.com>"]
 repository = "https://github.com/foisalislambd/mxshield"
 homepage = "https://github.com/foisalislambd/mxshield"
+keywords = ["antispam", "email", "dkim", "dmarc", "spf"]
+categories = ["email", "network-programming"]
 description = "Modern Rust anti-spam, email authentication, and deep MIME/macro security engine (Mailcow Rspamd + Olefy replacement)"
 
 [workspace.lints.rust]
@@ -41,12 +43,12 @@ doc_markdown = "allow"
 many_single_char_names = "allow"
 
 [workspace.dependencies]
-mxshield-core = { path = "crates/mxshield-core" }
-mxshield-auth = { path = "crates/mxshield-auth" }
-mxshield-bayes = { path = "crates/mxshield-bayes" }
-mxshield-inspect = { path = "crates/mxshield-inspect" }
-mxshield-guard = { path = "crates/mxshield-guard" }
-mxshield-server = { path = "crates/mxshield-server" }
+mxshield-core = { path = "crates/mxshield-core", version = "0.1.0" }
+mxshield-auth = { path = "crates/mxshield-auth", version = "0.1.0" }
+mxshield-bayes = { path = "crates/mxshield-bayes", version = "0.1.0" }
+mxshield-inspect = { path = "crates/mxshield-inspect", version = "0.1.0" }
+mxshield-guard = { path = "crates/mxshield-guard", version = "0.1.0" }
+mxshield-server = { path = "crates/mxshield-server", version = "0.1.0" }
 
 tokio = { version = "1", features = ["full"] }
 async-trait = "0.1"

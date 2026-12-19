@@ -6,6 +6,9 @@ rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
 description = "Deep MIME attachment, OOXML/OLE2 VBA macro, phishing URL, and ClamAV security inspector (Olefy replacement)"
 
 [lints]

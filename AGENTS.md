@@ -57,6 +57,7 @@ Releases are automated by `.github/workflows/release.yml` on push to `main`:
 - **Source of truth:** Root `VERSION.md` contains a single strict `X.Y.Z` semver line (e.g. `0.1.0`) and **must match** `[workspace.package].version` in `Cargo.toml`.
 - **Strict bump gate:** If `VERSION.md <= latest vX.Y.Z git tag`, CI skips cleanly without tagging or publishing.
 - **Never create git tags manually.** Bump `VERSION.md` and `Cargo.toml` together when ready to release.
+- **crates.io Trusted Publishing (OIDC):** `.github/workflows/release.yml` authenticates via `rust-lang/crates-io-auth-action@v1` (`id-token: write`) with no long-lived API token secret and publishes all workspace crates in topological order (`mxshield-core` -> `mxshield-auth` -> `mxshield-bayes` -> `mxshield-inspect` -> `mxshield-guard` -> `mxshield-server` -> `mxshield-cli`). Keep internal `[workspace.dependencies]` versions in sync with `VERSION.md`.
 
 ## 6. Porting & Progress Honesty Rules
 
