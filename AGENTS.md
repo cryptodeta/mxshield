@@ -16,13 +16,13 @@ Guide for AI coding agents and contributors working on **mxshield** (the Rust an
 
 | Crate | Purpose |
 | --- | --- |
-| `crates/mxshield-core` | MIME & RFC 5322 parser, 64-rule `RuleRegistry`, scoring engine, `force_actions`, multimaps, verdict thresholds, configuration types. |
-| `crates/mxshield-auth` | SPF (RFC 7208), DKIM (RFC 6376), DMARC + PSL + RUA reporting (RFC 7489), ARC (RFC 8617), BIMI, DNSBL/SURBL lookups. |
-| `crates/mxshield-bayes` | Statistical Bayes classifier with autolearn, token TTL/LRU expiry, in-memory store, and Valkey/Redis backend (`RedisBayesStore`). |
-| `crates/mxshield-inspect` | Attachment & content inspection: magic-byte vs MIME mismatch, OLE2/VBA macros, OOXML macros, PDF JavaScript/launch actions, ZIP/archive bomb guards, phishing URL & fuzzy-hash checks, ClamAV TCP/Unix socket client. |
-| `crates/mxshield-guard` | Greylisting, token-bucket rate limiting, reply-tracking allowlist, IP/domain allow/block lists. |
-| `crates/mxshield-server` | Axum HTTP API (`/checkv2`, `/v1/scan`, `/v1/learn/*`, `/v1/fuzzy`, `/v1/reply/register`, `/v1/symbols`, `/v1/stats`, `/healthz`, `/v1/health`, `/metrics`) and Sendmail/Postfix Milter v6 TCP server. |
-| `crates/mxshield-cli` | `mxshield` binary: `serve`, `scan`, `inspect`, `learn`. |
+| `src/core` | MIME & RFC 5322 parser, 64-rule `RuleRegistry`, scoring engine, `force_actions`, multimaps, verdict thresholds, configuration types. |
+| `src/auth` | SPF (RFC 7208), DKIM (RFC 6376), DMARC + PSL + RUA reporting (RFC 7489), ARC (RFC 8617), BIMI, DNSBL/SURBL lookups. |
+| `src/bayes` | Statistical Bayes classifier with autolearn, token TTL/LRU expiry, in-memory store, and Valkey/Redis backend (`RedisBayesStore`). |
+| `src/inspect` | Attachment & content inspection: magic-byte vs MIME mismatch, OLE2/VBA macros, OOXML macros, PDF JavaScript/launch actions, ZIP/archive bomb guards, phishing URL & fuzzy-hash checks, ClamAV TCP/Unix socket client. |
+| `src/guard` | Greylisting, token-bucket rate limiting, reply-tracking allowlist, IP/domain allow/block lists. |
+| `src/server` | Axum HTTP API (`/checkv2`, `/v1/scan`, `/v1/learn/*`, `/v1/fuzzy`, `/v1/reply/register`, `/v1/symbols`, `/v1/stats`, `/healthz`, `/v1/health`, `/metrics`) and Sendmail/Postfix Milter v6 TCP server. |
+| `src/main.rs` | `mxshield` binary: `serve`, `scan`, `inspect`, `learn`. |
 
 ## 3. Non-Negotiable Engineering & Security Invariants
 
@@ -47,7 +47,7 @@ Live Valkey/Redis Bayes integration test:
 
 ```bash
 VALKEY_URL=redis://127.0.0.1:6379/0 \
-  cargo test -p mxshield-bayes -- --ignored --nocapture
+  cargo test -- --ignored --nocapture
 ```
 
 ## 5. Release Process (`VERSION.md` Strict Semver Rule)
@@ -57,7 +57,7 @@ Releases are automated by `.github/workflows/release.yml` on push to `main`:
 - **Source of truth:** Root `VERSION.md` contains a single strict `X.Y.Z` semver line (e.g. `0.1.0`) and **must match** `[workspace.package].version` in `Cargo.toml`.
 - **Strict bump gate:** If `VERSION.md <= latest vX.Y.Z git tag`, CI skips cleanly without tagging or publishing.
 - **Never create git tags manually.** Bump `VERSION.md` and `Cargo.toml` together when ready to release.
-- **crates.io Trusted Publishing (OIDC):** `.github/workflows/release.yml` authenticates via `rust-lang/crates-io-auth-action@v1` (`id-token: write`) with no long-lived API token secret and publishes all workspace crates in topological order (`mxshield-core` -> `mxshield-auth` -> `mxshield-bayes` -> `mxshield-inspect` -> `mxshield-guard` -> `mxshield-server` -> `mxshield-cli`). Keep internal `[workspace.dependencies]` versions in sync with `VERSION.md`.
+- **crates.io Trusted Publishing (OIDC):** `.github/workflows/release.yml` authenticates via `rust-lang/crates-io-auth-action@v1` (`id-token: write`) with no long-lived API token secret and publishes the single `mxshield` crate (`cargo publish --locked`). Keep `Cargo.toml` package version in sync with `VERSION.md`.
 
 ## 6. Porting & Progress Honesty Rules
 

@@ -1,32 +1,40 @@
-[workspace]
-resolver = "2"
-members = [
-  "crates/mxshield-core",
-  "crates/mxshield-auth",
-  "crates/mxshield-bayes",
-  "crates/mxshield-inspect",
-  "crates/mxshield-guard",
-  "crates/mxshield-server",
-  "crates/mxshield-cli",
-]
-
-[workspace.package]
+[package]
+name = "mxshield"
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.80"
+description = "Modern Rust anti-spam, email authentication, and deep MIME/macro security engine (Mailcow Rspamd + Olefy replacement)"
 license = "MIT OR Apache-2.0"
 authors = ["Foisal Islam <foisalislambd@users.noreply.github.com>"]
 repository = "https://github.com/foisalislambd/mxshield"
 homepage = "https://github.com/foisalislambd/mxshield"
+readme = "README.md"
 keywords = ["antispam", "email", "dkim", "dmarc", "spf"]
 categories = ["email", "network-programming"]
-description = "Modern Rust anti-spam, email authentication, and deep MIME/macro security engine (Mailcow Rspamd + Olefy replacement)"
+exclude = [
+    "target/*",
+    ".github/*",
+    "docs/*",
+    "tools/*",
+    "FEATURES.tsv",
+    "PROGRESS.md",
+    "AGENTS.md",
+    "Dockerfile",
+]
 
-[workspace.lints.rust]
+[lib]
+name = "mxshield"
+path = "src/lib.rs"
+
+[[bin]]
+name = "mxshield"
+path = "src/main.rs"
+
+[lints.rust]
 unsafe_code = "forbid"
 missing_debug_implementations = "warn"
 
-[workspace.lints.clippy]
+[lints.clippy]
 all = { level = "warn", priority = -1 }
 pedantic = { level = "warn", priority = -1 }
 module_name_repetitions = "allow"
@@ -42,32 +50,27 @@ struct_excessive_bools = "allow"
 doc_markdown = "allow"
 many_single_char_names = "allow"
 
-[workspace.dependencies]
-mxshield-core = { path = "crates/mxshield-core", version = "0.1.0" }
-mxshield-auth = { path = "crates/mxshield-auth", version = "0.1.0" }
-mxshield-bayes = { path = "crates/mxshield-bayes", version = "0.1.0" }
-mxshield-inspect = { path = "crates/mxshield-inspect", version = "0.1.0" }
-mxshield-guard = { path = "crates/mxshield-guard", version = "0.1.0" }
-mxshield-server = { path = "crates/mxshield-server", version = "0.1.0" }
-
-tokio = { version = "1", features = ["full"] }
+[dependencies]
 async-trait = "0.1"
+axum = "0.8"
+base64 = "0.22"
+clap = { version = "4", features = ["derive"] }
+ed25519-dalek = { version = "2", features = ["pkcs8", "rand_core"] }
+flate2 = "1"
+hickory-resolver = "0.24"
+redis = { version = "0.27", features = ["tokio-comp"] }
+rsa = { version = "0.9", features = ["sha2"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-toml = "0.8"
+sha2 = "0.10"
 thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+toml = "0.8"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
-base64 = "0.22"
-sha2 = "0.10"
 zip = { version = "2", default-features = false, features = ["deflate"] }
-redis = { version = "0.27", features = ["tokio-comp"] }
-axum = "0.8"
-tower = { version = "0.5", features = ["util"] }
+
+[dev-dependencies]
 http-body-util = "0.1"
-clap = { version = "4", features = ["derive"] }
-hickory-resolver = "0.24"
-rsa = { version = "0.9", features = ["sha2"] }
-ed25519-dalek = { version = "2", features = ["pkcs8", "rand_core"] }
 rand = "0.8"
-flate2 = "1"
+tower = { version = "0.5", features = ["util"] }

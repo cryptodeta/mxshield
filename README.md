@@ -32,13 +32,19 @@
 
 | Crate | Description |
 | --- | --- |
-| `mxshield-core` | MIME parser, 64-rule `RuleRegistry`, scoring, multimaps, `force_actions` |
-| `mxshield-auth` | SPF, DKIM, DMARC, ARC, BIMI, DNSBL/SURBL evaluators |
-| `mxshield-bayes` | Statistical Bayes classifier with in-memory & Valkey/Redis stores |
-| `mxshield-inspect` | OLE2/OOXML/PDF/archive inspector, phishing URL scanner, ClamAV client |
-| `mxshield-guard` | Greylisting, token-bucket rate limiter, reply-tracking, allow/block lists |
-| `mxshield-server` | Axum HTTP API (`/checkv2`, `/v1/*`, `/metrics`) & Milter v6 server |
-| `mxshield-cli` | `mxshield` daemon and offline scanning CLI |
+| `src/core/` | MIME parser, 64-rule `RuleRegistry`, scoring, multimaps, `force_actions` |
+| `src/auth/` | SPF, DKIM, DMARC, ARC, BIMI, DNSBL/SURBL evaluators |
+| `src/bayes/` | Statistical Bayes classifier with in-memory & Valkey/Redis stores |
+| `src/inspect/` | OLE2/OOXML/PDF/archive inspector, phishing URL scanner, ClamAV client |
+| `src/guard/` | Greylisting, token-bucket rate limiter, reply-tracking, allow/block lists |
+| `src/server/` | Axum HTTP API (`/checkv2`, `/v1/*`, `/metrics`) & Milter v6 server |
+| `src/main.rs` | `mxshield` daemon and offline scanning CLI |
+
+## Install
+
+```bash
+cargo install mxshield
+```
 
 ## Quick Start
 
@@ -89,7 +95,7 @@ Live Valkey/Redis Bayes integration test:
 
 ```bash
 VALKEY_URL=redis://127.0.0.1:6379/0 \
-  cargo test -p mxshield-bayes -- --ignored --nocapture
+  cargo test -- --ignored --nocapture
 ```
 
 ## Releases
