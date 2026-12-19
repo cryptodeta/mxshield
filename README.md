@@ -1,175 +1,106 @@
 # mxshield
 
-> Modern, memory-safe Rust anti-spam, email authentication, and deep MIME/macro security engine — the standalone replacement for **Mailcow's Rspamd + Olefy** stack and a core pillar of the **Mailox** suite.
-
 [![CI](https://github.com/foisalislambd/mxshield/actions/workflows/ci.yml/badge.svg)](https://github.com/foisalislambd/mxshield/actions/workflows/ci.yml)
-[![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE)
+[![Release](https://github.com/foisalislambd/mxshield/actions/workflows/release.yml/badge.svg)](https://github.com/foisalislambd/mxshield/actions/workflows/release.yml)
+[![Rust](https://img.shields.io/badge/rust-1.80%2B-orange.svg)](https://www.rust-lang.org/)
+[![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE)
+
+**Memory-safe Rust anti-spam, email authentication, and attachment security engine** — built as the unified Rspamd + Olefy replacement for the **[Mailox](https://github.com/foisalislambd/mailox)** mail server suite, and fully usable standalone.
 
 ---
 
-## Vision
+## Ecosystem Role
 
-In traditional Mailcow deployments, spam filtering and attachment inspection require multiple heavy services across different languages (**Rspamd** in C/Lua, **Olefy** + **olevba** in Python, **ClamAV** in C, and **Redis** glue).
+| Engine | Role | Replaces |
+| --- | --- | --- |
+| **[mailox](https://github.com/foisalislambd/mailox)** | Admin Console, API, Webmail, ACME/TLS, Watchdog | Mailcow UI + ACME |
+| **[mxwire](https://github.com/foisalislambd/mxwire)** | SMTP/SMTPS/Submission/LMTP MTA, Queue, DKIM, MTA-STS/DANE | Postfix |
+| **[mxshield](https://github.com/foisalislambd/mxshield)** *(this repo)* | Anti-spam, SPF/DKIM/DMARC/ARC, Bayes, Attachment Inspector | Rspamd + Olefy |
+| **[dovecrate](https://github.com/foisalislambd/dovecrate)** | IMAP4rev2, POP3, LMTP, Sieve/ManageSieve, JMAP, Tantivy FTS | Dovecot |
+| **[davbay](https://github.com/foisalislambd/davbay)** | CalDAV & CardDAV Groupware Server | SOGo DAV |
 
-**mxshield** unifies email authentication, statistical Bayesian classification, greylisting, rate limiting, and native OOXML/OLE2 macro inspection into a single, modular **Rust Cargo workspace**:
+## Capabilities & Supported Standards
 
-- **Library-first + Standalone binary**: Embed any crate directly into your own Rust MTA (like `mxwire` / `mailox`) or run `mxshield serve` as a standalone HTTP/Milter daemon.
-- **Zero Python/C macro dependencies**: Native Rust OLE2 Compound File Binary Format (CFBF) and ZIP/OOXML parser replaces `olefy` + `olevba`.
-- **Low footprint**: Runs in tens of megabytes of RAM with `unsafe_code = "forbid"`.
-- **Horizontally scalable**: Pluggable `BayesStore` and `GuardStore` traits ship with both in-memory and **Valkey / Redis** backends.
-- **Optional ClamAV hook**: Native async `clamd` `INSTREAM` TCP client when antivirus scanning is desired.
-
----
-
-## Mailcow (Rspamd + Olefy) Parity Matrix
-
-| Capability | Mailcow Stack | mxshield Crate | Status |
-| :--- | :--- | :--- | :--- |
-| RFC 5322 / MIME parsing & URL extraction | Rspamd (C) | `mxshield-core` | Implemented |
-| Symbol/weight scoring & threshold actions | Rspamd (C/Lua) | `mxshield-core` | Implemented |
-| `X-MxShield-*` & `Authentication-Results` headers | Rspamd | `mxshield-core` | Implemented |
-| SPF, DKIM, DMARC, ARC evaluation | Rspamd | `mxshield-auth` | Implemented |
-| Async DNSBL / RBL / SURBL lookups | Rspamd + Unbound | `mxshield-auth` | Implemented |
-| Statistical Bayesian spam/ham learning | Rspamd + Redis | `mxshield-bayes` | Implemented (In-Memory + Valkey/Redis) |
-| Magic-byte vs extension mismatch detection | Rspamd + Olefy | `mxshield-inspect` | Implemented |
-| OOXML (`.docx`/`.xlsm`) & ZIP archive inspection | Olefy + Rspamd | `mxshield-inspect` | Implemented |
-| OLE2 (`.doc`/`.xls`) & `vbaProject.bin` macro inspection | Olefy (`olevba`) | `mxshield-inspect` | Implemented (Pure Rust CFBF) |
-| Phishing & obfuscated URL heuristics | Rspamd | `mxshield-inspect` | Implemented |
-| Optional ClamAV (`clamd`) antivirus scanning | `clamd-mailcow` | `mxshield-inspect` | Implemented (`INSTREAM` TCP) |
-| Greylisting & per-IP token-bucket rate limiting | Rspamd + Redis | `mxshield-guard` | Implemented (In-Memory + Valkey/Redis) |
-| Dynamic allow/block lists (IP & domain) | Rspamd multimap | `mxshield-guard` | Implemented |
-| HTTP scan/learn REST API & Milter framing | Rspamd controller/proxy | `mxshield-server` | Implemented |
-| Standalone daemon & CLI (`serve`, `scan`, `learn`, `inspect`) | `rspamc` / `rspamd` | `mxshield-cli` | Implemented |
-
----
-
-## Architecture
-
-```text
-                          Raw RFC 5322 / MIME Message
-                                      |
-                        +-------------+-------------+
-                        |  mxshield-server (axum)   |
-                        |  POST /check | /learn/*   |
-                        |  + Milter wire framing    |
-                        +-------------+-------------+
-                                      |
-                                      v
-                        +---------------------------+
-                        |       mxshield-core       |
-                        |  MIME Parser + Rule Pipe  |
-                        |  Symbol Scoring Engine    |
-                        +--+----+----+----+----+----+
-                           |    |    |    |    |
-          +----------------+    |    |    |    +-----------------+
-          v                     v    |    v                      v
- +-----------------+  +-------------+v+---------------+  +-----------------+
- | mxshield-guard  |  |mxshield-auth| |mxshield-bayes |  |mxshield-inspect |
- | Allow/Blocklist |  | SPF/DKIM/   | | Tokenizer &   |  | Magic Mismatch  |
- | Rate Limiting   |  | DMARC/ARC   | | Log-Odds      |  | OOXML/ZIP/OLE2  |
- | Greylisting     |  | DNSBL/SURBL | | Classifier    |  | VBA Macro Scan  |
- +--------+--------+  +------+------+ +-------+-------+  | Phishing URLs   |
-          |                  |                |          | ClamAV INSTREAM |
-          v                  v                v          +--------+--------+
-   In-Memory /        hickory-resolver  In-Memory /               |
-   Valkey / Redis     (System / Custom) Valkey / Redis     Optional clamd
-                                                           (TCP :3310)
-```
-
----
+- **Email Authentication:** **SPF** (RFC 7208), **DKIM** (RFC 6376), **DMARC** with Public Suffix List, `pct` sampling & RUA reports (RFC 7489), **ARC** (RFC 8617), and **BIMI**.
+- **64-Rule Heuristic Engine:** Configurable symbol weights, multimaps, `force_actions`, phishing URL analysis, DNSBL/SURBL lookups, and fuzzy hashing.
+- **Statistical Bayes Classifier:** Autolearn + manual spam/ham training, token TTL/LRU expiry, in-memory or **Valkey/Redis** backend.
+- **Attachment & Malware Security:** Magic-byte vs MIME mismatch detection, OLE2/VBA macro & OOXML macro inspection, PDF active-content checks, archive zip-bomb protection, and **ClamAV** (TCP & Unix socket) integration.
+- **MTA Integration:** Rspamd-compatible `/checkv2`, native `/v1/scan` JSON API, and **Sendmail/Postfix Milter v6** TCP listener.
+- **Observability:** `/healthz`, `/v1/health`, `/v1/stats`, and Prometheus `/metrics`.
 
 ## Workspace Crates
 
-- **`crates/mxshield-core`** — RFC 5322/MIME parser, TOML configuration, `Rule` trait, `ScoringEngine`, action thresholds, and header formatting.
-- **`crates/mxshield-auth`** — Async `DnsResolver` trait (`HickoryDnsResolver` + `MockDnsResolver`), SPF/DKIM/DMARC/ARC evaluation, and IP DNSBL / URL SURBL checks.
-- **`crates/mxshield-bayes`** — Statistical Bayesian spam/ham classifier (`learn_spam`, `learn_ham`, `classify`) with `InMemoryBayesStore` and `RedisBayesStore` (Valkey/Redis).
-- **`crates/mxshield-inspect`** — Deep attachment & security inspector (magic bytes, double extensions, ZIP/OOXML, pure-Rust OLE2 CFBF VBA macro detector, phishing URLs, and optional `ClamAvClient`).
-- **`crates/mxshield-guard`** — Greylisting, token-bucket rate limiting, and dynamic allow/block lists with `InMemoryGuardStore` and `RedisGuardStore`.
-- **`crates/mxshield-server`** — Standalone `axum` HTTP API (`/health`, `/check`, `/learn/spam`, `/learn/ham`) and Sendmail/Postfix Milter protocol framing.
-- **`crates/mxshield-cli`** — Binary `mxshield` offering `serve`, `scan`, `learn`, and `inspect` subcommands.
+| Crate | Description |
+| --- | --- |
+| `mxshield-core` | MIME parser, 64-rule `RuleRegistry`, scoring, multimaps, `force_actions` |
+| `mxshield-auth` | SPF, DKIM, DMARC, ARC, BIMI, DNSBL/SURBL evaluators |
+| `mxshield-bayes` | Statistical Bayes classifier with in-memory & Valkey/Redis stores |
+| `mxshield-inspect` | OLE2/OOXML/PDF/archive inspector, phishing URL scanner, ClamAV client |
+| `mxshield-guard` | Greylisting, token-bucket rate limiter, reply-tracking, allow/block lists |
+| `mxshield-server` | Axum HTTP API (`/checkv2`, `/v1/*`, `/metrics`) & Milter v6 server |
+| `mxshield-cli` | `mxshield` daemon and offline scanning CLI |
 
----
+## Quick Start
 
-## Quickstart
+### Docker (GHCR)
 
-### Build & Test
+```bash
+docker pull ghcr.io/foisalislambd/mxshield:latest
+docker run -d --name mxshield \
+  -p 11333:11333 -p 11332:11332 \
+  -v $(pwd)/mxshield.toml:/etc/mxshield/mxshield.toml:ro \
+  ghcr.io/foisalislambd/mxshield:latest
+```
+
+### Build from Source
+
+```bash
+cargo build --release --locked --bin mxshield
+cp mxshield.example.toml mxshield.toml
+
+# Start HTTP API (11333) + Milter v6 (11332)
+./target/release/mxshield --config mxshield.toml serve --bind 0.0.0.0:11333 --milter-bind 0.0.0.0:11332
+
+# Scan an email via HTTP API
+curl -sS -X POST http://127.0.0.1:11333/v1/scan --data-binary @sample.eml
+
+# Scan a raw .eml file offline via CLI
+./target/release/mxshield scan sample.eml
+```
+
+## Ports & HTTP Endpoints
+
+| Port | Protocol | Endpoints |
+| --- | --- | --- |
+| `11333/tcp` | HTTP | `GET /healthz`, `GET /v1/health`, `GET /metrics`, `GET /v1/stats`, `GET /v1/symbols`, `POST /v1/scan`, `POST /checkv2`, `POST /v1/learn/spam`, `POST /v1/learn/ham`, `POST /v1/fuzzy`, `POST /v1/reply/register` |
+| `11332/tcp` | Milter v6 | Sendmail/Postfix/mxwire Milter TCP protocol |
+| `11334/tcp` | Controller | Optional controller port (exposed in Dockerfile) |
+
+## Testing & Verification
 
 ```bash
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
+python3 tools/check.py --all
 ```
 
-### Run the Standalone HTTP Daemon
+Live Valkey/Redis Bayes integration test:
 
 ```bash
-cp mxshield.example.toml mxshield.toml
-cargo run -p mxshield-cli -- serve --config mxshield.toml --bind 127.0.0.1:11333
+VALKEY_URL=redis://127.0.0.1:6379/0 \
+  cargo test -p mxshield-bayes -- --ignored --nocapture
 ```
 
-### Scan an Email via HTTP API
+## Releases
 
-```bash
-curl -s http://127.0.0.1:11333/health
-
-curl -s -X POST http://127.0.0.1:11333/check \
-  -H "X-MxShield-IP: 203.0.113.42" \
-  -H "X-MxShield-From: sender@example.com" \
-  -H "X-MxShield-Rcpt: user@yourdomain.com" \
-  --data-binary @sample.eml
-```
-
-### CLI Usage
-
-```bash
-# Scan a raw .eml file offline (without live DNS lookups)
-cargo run -p mxshield-cli -- scan sample.eml --offline
-
-# Inspect attachments, OOXML/OLE2 macros, and URLs
-cargo run -p mxshield-cli -- inspect sample.eml --json
-
-# Train the Bayesian classifier
-cargo run -p mxshield-cli -- learn spam spam.eml
-cargo run -p mxshield-cli -- learn ham legit.eml
-```
-
----
+Releases are driven by root `VERSION.md` (strict `X.Y.Z` semver). Pushing to `main` with a version strictly greater than the latest `vX.Y.Z` tag triggers `.github/workflows/release.yml` to run the full quality gate, publish `ghcr.io/foisalislambd/mxshield`, and create a GitHub Release with release tarball and `SHA256SUMS.txt`.
 
 ## Documentation
 
+- [Operations Guide](docs/OPERATIONS.md) — configuration, endpoints, Prometheus metrics, deployment & troubleshooting
 - [Architecture](docs/architecture.md)
-- [Rules & Scoring](docs/rules-and-scoring.md)
 - [Configuration Reference](docs/configuration.md)
-- [Mailcow (Rspamd + Olefy) Comparison](docs/mailcow-comparison.md)
-- [Contributing Guide](CONTRIBUTING.md)
-
----
-
-## License
-
-Dual-licensed under **MIT** or **Apache-2.0**. See [LICENSE](LICENSE).
-
-
----
-
-## Phase 2 Production Capabilities
-
-- **Email Authentication (`mxshield-auth`)**:
-  - Full RFC 7208 recursive **SPF** evaluator (`v=spf1`, `a`, `mx`, `ip4`, `ip6`, `include`, `exists`, `ptr`, `redirect`, `all`, strict 10-DNS-lookup and 2-void-lookup limits, macro expansion).
-  - Real cryptographic **DKIM** (RFC 6376 / 8301 / 8463) verification & signing for **RSA-SHA256** and **Ed25519-SHA256**, `relaxed` and `simple` header/body canonicalization, `l=` length limits, `t=`/`x=` timestamps, and DNS `<selector>._domainkey.<domain>` lookup.
-  - Full **DMARC** (RFC 7489) evaluator with organizational domain fallback, strict & relaxed SPF/DKIM alignment, `p=`/`sp=`/`pct=` policies, and structured RUA aggregate report event emission.
-  - Real **ARC** (RFC 8617) chain parser & cryptographic verifier (`ARC-Seal`, `ARC-Message-Signature`, `ARC-Authentication-Results`).
-  - Parallel IPv4 reverse-octet & IPv6 reverse-nibble **DNSBL** and extracted-URL **URIBL** checks with configurable weights and per-query DNS timeouts.
-- **Statistical Bayes & Fuzzy Hashing (`mxshield-bayes`)**:
-  - Multi-token (unigrams, bigrams, header-scoped tokens) **Robinson-Fisher chi-square** classifier with global and per-user scopes on both `InMemoryBayesStore` and Valkey/Redis `RedisBayesStore`.
-  - 64-bit **SimHash** shingling fuzzy body hashing (`InMemoryFuzzyStore` + `RedisFuzzyStore`) for near-duplicate spam detection.
-- **Deep Attachment, Macro, PDF & ClamAV Inspection (`mxshield-inspect`)**:
-  - Bounded ZIP / OOXML archive traversal detecting `vbaProject.bin`, external XML relationships (`TargetMode="External"`), DDE/formula injection, encrypted zips, zip bombs (entry count, ratio, and uncompressed size caps), double extensions, and MIME/magic-byte mismatches.
-  - Native Rust **OLE2 CFBF** binary parser reading the 512-byte header, FAT, and UTF-16LE directory entries to detect VBA macro storages and suspicious macro payloads.
-  - **PDF** dictionary and bounded `FlateDecode` stream scanner detecting `/JavaScript`, `/JS`, `/OpenAction`, `/AA`, `/Launch`, `/EmbeddedFile`, and `/URI`.
-  - Optional async **ClamAV** `clamd` TCP `INSTREAM` client with timeout.
-- **Valkey/Redis Guard (`mxshield-guard`)**:
-  - IP-prefix triplet greylisting with auto-whitelisting, per-IP/per-sender sliding-window rate limiting (Redis Sorted Sets + in-memory), and outbound reply-chain whitelisting (`In-Reply-To` / `References`).
-- **Milter TCP Server & Rspamd-Compatible HTTP API (`mxshield-server`)**:
-  - Real Sendmail/Postfix **Milter v6** binary wire protocol TCP server (`OPTNEG`, `CONNECT`, `HELO`, `MAIL`, `RCPT`, `HEADER`, `EOH`, `BODY`, `BODYEOB` -> `ADDHEADER`/`ACCEPT`/`TEMPFAIL`/`REJECT`).
-  - Rspamd-compatible `POST /checkv2` alongside `/v1/scan`, `/v1/learn/spam`, `/v1/learn/ham`, `/v1/fuzzy`, `/v1/reply/register`, `/v1/symbols`, `/v1/stats`, `/healthz`, and Prometheus `/metrics`, with graceful shutdown via `tokio::signal`.
+- [Rules & Scoring](docs/rules-and-scoring.md)
+- [Mailcow / Rspamd Comparison](docs/mailcow-comparison.md)
+- [Agent & Contributor Guide](AGENTS.md)
