@@ -1,112 +1,105 @@
 # mxshield
 
+[![Crates.io](https://img.shields.io/crates/v/mxshield.svg)](https://crates.io/crates/mxshield)
+[![Docs.rs](https://docs.rs/mxshield/badge.svg)](https://docs.rs/mxshield)
 [![CI](https://github.com/foisalislambd/mxshield/actions/workflows/ci.yml/badge.svg)](https://github.com/foisalislambd/mxshield/actions/workflows/ci.yml)
-[![Release](https://github.com/foisalislambd/mxshield/actions/workflows/release.yml/badge.svg)](https://github.com/foisalislambd/mxshield/actions/workflows/release.yml)
-[![Rust](https://img.shields.io/badge/rust-1.80%2B-orange.svg)](https://www.rust-lang.org/)
-[![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE)
+[![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE)
 
-**Memory-safe Rust anti-spam, email authentication, and attachment security engine** — built as the unified Rspamd + Olefy replacement for the **[Mailox](https://github.com/foisalislambd/mailox)** mail server suite, and fully usable standalone.
+**mxshield** is a high-speed, memory-safe Rust anti-spam, email authentication, and MIME/macro security engine built with `#![forbid(unsafe_code)]`. It evaluates incoming and outgoing mail over HTTP (`/checkv2` and `/v1/*`) or Milter TCP, combining SPF/DKIM/DMARC/ARC verification, DNSBLs, greylisting, per-user Bayesian filtering, and deep OOXML/OLE2/PDF/phishing inspection.
 
----
+## Highlights
 
-## Ecosystem Role
+- **Email authentication** — native SPF, DKIM, DMARC, and ARC verification with clean `Authentication-Results` headers.
+- **Multi-layer spam scoring** — DNSBL/SURBL lookups, greylisting, fuzzy hashing, rate limiting, and per-user/global Bayesian learning.
+- **Deep content inspection** — detects dangerous attachments, Office OOXML/OLE2 macros, suspicious PDF actions, and phishing URLs without needing heavy external runtimes.
+- **Drop-in HTTP & Milter daemon** — exposes `/checkv2`, `/v1/scan`, `/v1/health`, and an optional Milter TCP listener.
 
-| Engine | Role | Replaces |
-| --- | --- | --- |
-| **[mailox](https://github.com/foisalislambd/mailox)** | Admin Console, API, Webmail, ACME/TLS, Watchdog | Mailcow UI + ACME |
-| **[mxwire](https://github.com/foisalislambd/mxwire)** | SMTP/SMTPS/Submission/LMTP MTA, Queue, DKIM, MTA-STS/DANE | Postfix |
-| **[mxshield](https://github.com/foisalislambd/mxshield)** *(this repo)* | Anti-spam, SPF/DKIM/DMARC/ARC, Bayes, Attachment Inspector | Rspamd + Olefy |
-| **[dovecrate](https://github.com/foisalislambd/dovecrate)** | IMAP4rev2, POP3, LMTP, Sieve/ManageSieve, JMAP, Tantivy FTS | Dovecot |
-| **[davbay](https://github.com/foisalislambd/davbay)** | CalDAV & CardDAV Groupware Server | SOGo DAV |
+## Quick Start
 
-## Capabilities & Supported Standards
+### 1. Install via Cargo
 
-- **Email Authentication:** **SPF** (RFC 7208), **DKIM** (RFC 6376), **DMARC** with Public Suffix List, `pct` sampling & RUA reports (RFC 7489), **ARC** (RFC 8617), and **BIMI**.
-- **64-Rule Heuristic Engine:** Configurable symbol weights, multimaps, `force_actions`, phishing URL analysis, DNSBL/SURBL lookups, and fuzzy hashing.
-- **Statistical Bayes Classifier:** Autolearn + manual spam/ham training, token TTL/LRU expiry, in-memory or **Valkey/Redis** backend.
-- **Attachment & Malware Security:** Magic-byte vs MIME mismatch detection, OLE2/VBA macro & OOXML macro inspection, PDF active-content checks, archive zip-bomb protection, and **ClamAV** (TCP & Unix socket) integration.
-- **MTA Integration:** Rspamd-compatible `/checkv2`, native `/v1/scan` JSON API, and **Sendmail/Postfix Milter v6** TCP listener.
-- **Observability:** `/healthz`, `/v1/health`, `/v1/stats`, and Prometheus `/metrics`.
-
-## Workspace Crates
-
-| Crate | Description |
-| --- | --- |
-| `src/core/` | MIME parser, 64-rule `RuleRegistry`, scoring, multimaps, `force_actions` |
-| `src/auth/` | SPF, DKIM, DMARC, ARC, BIMI, DNSBL/SURBL evaluators |
-| `src/bayes/` | Statistical Bayes classifier with in-memory & Valkey/Redis stores |
-| `src/inspect/` | OLE2/OOXML/PDF/archive inspector, phishing URL scanner, ClamAV client |
-| `src/guard/` | Greylisting, token-bucket rate limiter, reply-tracking, allow/block lists |
-| `src/server/` | Axum HTTP API (`/checkv2`, `/v1/*`, `/metrics`) & Milter v6 server |
-| `src/main.rs` | `mxshield` daemon and offline scanning CLI |
-
-## Install
+Available on [crates.io/crates/mxshield](https://crates.io/crates/mxshield):
 
 ```bash
 cargo install mxshield
 ```
 
-## Quick Start
-
-### Docker (GHCR)
+### 2. Run with Docker
 
 ```bash
 docker pull ghcr.io/foisalislambd/mxshield:latest
 docker run -d --name mxshield \
   -p 11333:11333 -p 11332:11332 \
-  -v $(pwd)/mxshield.toml:/etc/mxshield/mxshield.toml:ro \
   ghcr.io/foisalislambd/mxshield:latest
 ```
 
-### Build from Source
+Verify the daemon is healthy:
 
 ```bash
-cargo build --release --locked --bin mxshield
+curl http://localhost:11333/v1/health
+```
+
+### 3. Build from Source
+
+```bash
+git clone https://github.com/foisalislambd/mxshield.git
+cd mxshield
+cargo build --release
+./target/release/mxshield --help
+```
+
+## Easy Usage & Configuration Guide
+
+Copy the example config (or run with built-in defaults):
+
+```bash
 cp mxshield.example.toml mxshield.toml
-
-# Start HTTP API (11333) + Milter v6 (11332)
-./target/release/mxshield --config mxshield.toml serve --bind 0.0.0.0:11333 --milter-bind 0.0.0.0:11332
-
-# Scan an email via HTTP API
-curl -sS -X POST http://127.0.0.1:11333/v1/scan --data-binary @sample.eml
-
-# Scan a raw .eml file offline via CLI
-./target/release/mxshield scan sample.eml
 ```
 
-## Ports & HTTP Endpoints
-
-| Port | Protocol | Endpoints |
-| --- | --- | --- |
-| `11333/tcp` | HTTP | `GET /healthz`, `GET /v1/health`, `GET /metrics`, `GET /v1/stats`, `GET /v1/symbols`, `POST /v1/scan`, `POST /checkv2`, `POST /v1/learn/spam`, `POST /v1/learn/ham`, `POST /v1/fuzzy`, `POST /v1/reply/register` |
-| `11332/tcp` | Milter v6 | Sendmail/Postfix/mxwire Milter TCP protocol |
-| `11334/tcp` | Controller | Optional controller port (exposed in Dockerfile) |
-
-## Testing & Verification
+### Common CLI Commands
 
 ```bash
-cargo fmt --all -- --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
-python3 tools/check.py --all
+# Start the HTTP (/checkv2, /v1/*) and Milter TCP daemon
+mxshield --config mxshield.toml serve --bind 0.0.0.0:11333 --milter-bind 0.0.0.0:11332
+
+# Scan a raw .eml message and print the spam verdict (add --json for machine output)
+mxshield scan message.eml --ip 203.0.113.10 --from sender@example.org --rcpt alice@example.com --json
+
+# Offline scan without live DNS queries
+mxshield scan message.eml --offline
+
+# Train the Bayesian classifier on spam or ham samples
+mxshield learn spam spam-sample.eml --user alice@example.com
+mxshield learn ham ham-sample.eml --user alice@example.com
+
+# Run deep attachment, macro, PDF, and phishing URL inspection
+mxshield inspect suspicious.eml --json
 ```
 
-Live Valkey/Redis Bayes integration test:
+### Ports & Endpoints
 
-```bash
-VALKEY_URL=redis://127.0.0.1:6379/0 \
-  cargo test -- --ignored --nocapture
-```
+| Port / Path | Purpose |
+| :--- | :--- |
+| `11333` | HTTP scanning & admin API (`POST /checkv2`, `GET /v1/health`) |
+| `11332` | Milter TCP listener for MTA integration |
 
-## Releases
+## The Mailox Suite
 
-Releases are driven by root `VERSION.md` (strict `X.Y.Z` semver). Pushing to `main` with a version strictly greater than the latest `vX.Y.Z` tag triggers `.github/workflows/release.yml` to run the full quality gate, publish `ghcr.io/foisalislambd/mxshield`, and create a GitHub Release with release tarball and `SHA256SUMS.txt`.
+Mailox is built as five focused, standalone Rust engines that work seamlessly together or independently:
 
-## Documentation
+| Engine | Crate | Role |
+| :--- | :--- | :--- |
+| **[mailox](https://github.com/foisalislambd/mailox)** | [`mailox`](https://crates.io/crates/mailox) | Control plane, Admin API & Web UI, Webmail, ACME TLS, Autodiscover, Watchdog, and Backup CLI |
+| **[mxwire](https://github.com/foisalislambd/mxwire)** | [`mxwire`](https://crates.io/crates/mxwire) | Async SMTP / MTA server, submission, outbound queue, DKIM signing, and MTA-STS / DANE |
+| **[mxshield](https://github.com/foisalislambd/mxshield)** | [`mxshield`](https://crates.io/crates/mxshield) | Anti-spam, SPF/DKIM/DMARC/ARC authentication, Bayes classifier, and MIME/macro security |
+| **[dovecrate](https://github.com/foisalislambd/dovecrate)** | [`dovecrate`](https://crates.io/crates/dovecrate) | Mail store, IMAP4rev2/IMAPS, POP3/POP3S, LMTP, ManageSieve, JMAP, and Tantivy full-text search |
+| **[davbay](https://github.com/foisalislambd/davbay)** | [`davbay`](https://crates.io/crates/davbay) | CalDAV, CardDAV, and WebDAV server for calendars, contacts, tasks, and iMIP scheduling |
 
-- [Operations Guide](docs/OPERATIONS.md) — configuration, endpoints, Prometheus metrics, deployment & troubleshooting
-- [Architecture](docs/architecture.md)
-- [Configuration Reference](docs/configuration.md)
-- [Rules & Scoring](docs/rules-and-scoring.md)
-- [Mailcow / Rspamd Comparison](docs/mailcow-comparison.md)
-- [Agent & Contributor Guide](AGENTS.md)
+## License
+
+Dual-licensed under either of:
+
+- **MIT License** ([LICENSE-MIT](LICENSE-MIT) or <https://opensource.org/licenses/MIT>)
+- **Apache License, Version 2.0** ([LICENSE-APACHE](LICENSE-APACHE) or <https://www.apache.org/licenses/LICENSE-2.0>)
+
+at your option.

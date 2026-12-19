@@ -14,11 +14,6 @@ categories = ["email", "network-programming"]
 exclude = [
     "target/*",
     ".github/*",
-    "docs/*",
-    "tools/*",
-    "FEATURES.tsv",
-    "PROGRESS.md",
-    "AGENTS.md",
     "Dockerfile",
 ]
 
